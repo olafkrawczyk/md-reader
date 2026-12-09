@@ -104,6 +104,16 @@ const DOC = [
   "| --- | --- |",
   "| one | two |",
   "",
+  "```mermaid",
+  "flowchart LR",
+  `  ${Array.from({ length: 40 }, (_, i) => `N${i}`).join("-->")}`,
+  "```",
+  "",
+  // A 3000px-wide image: wider than any printed page box.
+  `![wide](data:image/svg+xml;utf8,${encodeURIComponent(
+    '<svg xmlns="http://www.w3.org/2000/svg" width="3000" height="200"><rect width="3000" height="200" fill="#ccc"/></svg>',
+  )})`,
+  "",
   Array.from({ length: 60 }, (_, i) => `Filler paragraph ${i + 1} to overflow the viewport.`).join(
     "\n\n",
   ),
@@ -202,6 +212,71 @@ check("code tokens use the light shiki colours", async (page) => {
   assert(lum < 0.6, `expected light-theme (dark) token colour, got ${color} (luminance ${lum})`);
 });
 
+check("focus-mode dimming is dropped, including the state classes", async (page) => {
+  await page.evaluate(() => {
+    const reader = document.querySelector(".mdr-reader");
+    reader.setAttribute("data-focus-mode", "true");
+    const units = [...reader.querySelectorAll("[data-focus-unit]")].slice(0, 3);
+    units[1].classList.add("is-ancestor");
+    units[2].classList.add("is-focused");
+  });
+  // The screen rules transition opacity over 180ms; read the settled value.
+  await page.waitForTimeout(400);
+  const opacities = await page.evaluate(() => {
+    const reader = document.querySelector(".mdr-reader");
+    const units = [...reader.querySelectorAll("[data-focus-unit]")].slice(0, 3);
+    const result = {
+      plain: getComputedStyle(units[0]).opacity,
+      "is-ancestor": getComputedStyle(units[1]).opacity,
+      "is-focused": getComputedStyle(units[2]).opacity,
+    };
+    units[1].classList.remove("is-ancestor");
+    units[2].classList.remove("is-focused");
+    reader.removeAttribute("data-focus-mode");
+    return result;
+  });
+  for (const [variant, opacity] of Object.entries(opacities)) {
+    assert(
+      opacity === "1",
+      `expected focus unit (${variant}) opacity 1 in print, got ${opacity}`,
+    );
+  }
+});
+
+check("wide diagrams and images fit the printed measure", async (page) => {
+  const widths = await page.evaluate(() => {
+    const reader = document.querySelector(".mdr-reader");
+    const svg = document.querySelector(".mdr-reader .mdr-mermaid svg");
+    const img = document.querySelector(".mdr-reader img");
+    return {
+      reader: reader.clientWidth,
+      svg: svg === null ? null : svg.getBoundingClientRect().width,
+      img: img === null ? null : img.getBoundingClientRect().width,
+    };
+  });
+  for (const key of ["svg", "img"]) {
+    assert(widths[key] !== null, `expected a printed ${key} in the document`);
+    assert(
+      widths[key] <= widths.reader,
+      `expected ${key} width <= reader width ${widths.reader}, got ${widths[key]}`,
+    );
+  }
+});
+
+check("dark-only fills do not leak into print", async (page) => {
+  const fills = await page.evaluate(() =>
+    ["--mdr-fill-hover", "--mdr-fill-active", "--mdr-fill-selected", "--mdr-focus-ring"].map(
+      (name) => [name, getComputedStyle(document.documentElement).getPropertyValue(name).trim()],
+    ),
+  );
+  for (const [name, value] of fills) {
+    assert(
+      !value.includes("255, 255, 255") && !value.includes("108, 178, 255"),
+      `expected ${name} to use the light value in print, got ${value}`,
+    );
+  }
+});
+
 check("screen media still uses the dark shiki colours in dark appearance", async (page) => {
   const tokenColor = () =>
     page.evaluate(() => {
@@ -257,6 +332,8 @@ async function main() {
     await page.locator(".mdr-explorer-row", { hasText: "doc.md" }).click();
     await page.locator(".mdr-reader").waitFor();
     await page.locator(".mdr-reader .shiki").waitFor();
+    await page.locator(".mdr-reader .mdr-mermaid svg").waitFor({ timeout: 15000 });
+    await page.locator(".mdr-reader img").waitFor();
     await page.evaluate(() => {
       document.documentElement.setAttribute("data-appearance", "dark");
     });

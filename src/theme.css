@@ -62,35 +62,39 @@
   --mdr-row-height: 28px;
 }
 
-[data-appearance="dark"] {
-  --mdr-color-bg: #1d1d1f;
-  --mdr-color-bg-elevated: #2a2a2c;
-  --mdr-color-bg-sidebar: #232325;
+/* Dark appearance is a screen concern only: printing is always paper, so the
+   print stylesheet inherits the :root light palette untouched. */
+@media screen {
+  [data-appearance="dark"] {
+    --mdr-color-bg: #1d1d1f;
+    --mdr-color-bg-elevated: #2a2a2c;
+    --mdr-color-bg-sidebar: #232325;
 
-  --mdr-color-fg: #f5f5f7;
-  --mdr-color-fg-secondary: #b0b0b5;
-  --mdr-color-fg-muted: #78787d;
+    --mdr-color-fg: #f5f5f7;
+    --mdr-color-fg-secondary: #b0b0b5;
+    --mdr-color-fg-muted: #78787d;
 
-  --mdr-color-accent: #6cb2ff;
-  --mdr-color-accent-fg: #10233a;
-  --mdr-color-separator: rgba(255, 255, 255, 0.12);
-  --mdr-fill-hover: rgba(255, 255, 255, 0.07);
-  --mdr-fill-active: rgba(255, 255, 255, 0.12);
-  --mdr-fill-selected: rgba(108, 178, 255, 0.25);
-  --mdr-focus-ring: rgba(108, 178, 255, 0.5);
+    --mdr-color-accent: #6cb2ff;
+    --mdr-color-accent-fg: #10233a;
+    --mdr-color-separator: rgba(255, 255, 255, 0.12);
+    --mdr-fill-hover: rgba(255, 255, 255, 0.07);
+    --mdr-fill-active: rgba(255, 255, 255, 0.12);
+    --mdr-fill-selected: rgba(108, 178, 255, 0.25);
+    --mdr-focus-ring: rgba(108, 178, 255, 0.5);
 
-  --mdr-syntax-keyword: #fc5fa3;
-  --mdr-syntax-string: #fc6a5d;
-  --mdr-syntax-comment: #6c7986;
-  --mdr-syntax-constant: #d0bf69;
-  --mdr-syntax-entity: #41a1c0;
+    --mdr-syntax-keyword: #fc5fa3;
+    --mdr-syntax-string: #fc6a5d;
+    --mdr-syntax-comment: #6c7986;
+    --mdr-syntax-constant: #d0bf69;
+    --mdr-syntax-entity: #41a1c0;
 
-  /* dark-appearance variants of the content tints (default/sepia/slate/
-     high-contrast) — the composite --mdr-content-tint follows automatically */
-  --mdr-content-tint-default: var(--mdr-color-fg);
-  --mdr-content-tint-sepia: #d6b98c;
-  --mdr-content-tint-slate: #b6c6d6;
-  --mdr-content-tint-high-contrast: #ffffff;
+    /* dark-appearance variants of the content tints (default/sepia/slate/
+       high-contrast) — the composite --mdr-content-tint follows automatically */
+    --mdr-content-tint-default: var(--mdr-color-fg);
+    --mdr-content-tint-sepia: #d6b98c;
+    --mdr-content-tint-slate: #b6c6d6;
+    --mdr-content-tint-high-contrast: #ffffff;
+  }
 }
 
 * {
@@ -1840,36 +1844,12 @@ nav.mdr-explorer[data-drop="true"] {
 
 /* ---- print: paper look ----
    Printing always renders paper — white page, dark text, light code and
-   diagram colors — regardless of the active appearance, so the dark token
-   values are reset here (this block wins on source order). The reading font
-   carries over so print matches what was on screen. */
+   diagram colors — regardless of the active appearance. The palette needs no
+   reset here: the dark overrides are scoped to @media screen, so print sees
+   the :root light values. The reading font carries over so print matches what
+   was on screen. */
 
 @media print {
-  :root {
-    --mdr-color-bg: #ffffff;
-    --mdr-color-bg-elevated: #f5f5f4;
-    --mdr-color-bg-sidebar: #f2f1ee;
-
-    --mdr-color-fg: #1d1d1f;
-    --mdr-color-fg-secondary: #56565c;
-    --mdr-color-fg-muted: #8e8e93;
-
-    --mdr-color-accent: #007aff;
-    --mdr-color-accent-fg: #ffffff;
-    --mdr-color-separator: rgba(0, 0, 0, 0.09);
-
-    --mdr-syntax-keyword: #ad3da4;
-    --mdr-syntax-string: #d12f1b;
-    --mdr-syntax-comment: #707f8c;
-    --mdr-syntax-constant: #272ad8;
-    --mdr-syntax-entity: #3e8087;
-
-    --mdr-content-tint-default: var(--mdr-color-fg);
-    --mdr-content-tint-sepia: #5b4636;
-    --mdr-content-tint-slate: #3f4c5d;
-    --mdr-content-tint-high-contrast: #000000;
-  }
-
   /* App chrome: nothing but the reading pane reaches paper. */
   .mdr-toolbar,
   .mdr-tabstrip,
@@ -1909,7 +1889,7 @@ nav.mdr-explorer[data-drop="true"] {
   }
 
   .mdr-reader {
-    background: #ffffff;
+    background: var(--mdr-color-bg);
     color: var(--mdr-content-tint);
     max-inline-size: none;
     padding: 0;
@@ -1921,7 +1901,11 @@ nav.mdr-explorer[data-drop="true"] {
     padding-block: 0;
   }
 
-  .mdr-reader[data-focus-mode="true"] [data-focus-unit] {
+  /* The state classes carry a higher specificity on screen, so the reset
+     has to match them too. */
+  .mdr-reader[data-focus-mode="true"] [data-focus-unit],
+  .mdr-reader[data-focus-mode="true"] [data-focus-unit].is-ancestor,
+  .mdr-reader[data-focus-mode="true"] [data-focus-unit].is-focused {
     opacity: 1;
   }
 
@@ -1935,6 +1919,14 @@ nav.mdr-explorer[data-drop="true"] {
     overflow: visible;
     print-color-adjust: exact;
     -webkit-print-color-adjust: exact;
+  }
+
+  /* Paper has no horizontal scroll: wide diagrams and images scale to the
+     measure instead of being truncated at the page edge. */
+  .mdr-reader .mdr-mermaid svg,
+  .mdr-reader img {
+    max-width: 100%;
+    height: auto;
   }
 
   .mdr-reader h1,
