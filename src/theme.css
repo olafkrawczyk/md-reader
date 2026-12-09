@@ -901,8 +901,12 @@ nav.mdr-explorer[data-drop="true"] {
   background-color: transparent !important;
 }
 
-[data-appearance="dark"] .mdr-reader .shiki span {
-  color: var(--shiki-dark) !important;
+/* Screen only: print falls back to shiki's inline light colors (the paper
+   look always prints light tokens, whatever the appearance). */
+@media screen {
+  [data-appearance="dark"] .mdr-reader .shiki span {
+    color: var(--shiki-dark) !important;
+  }
 }
 
 .mdr-reader code {
@@ -1832,4 +1836,116 @@ nav.mdr-explorer[data-drop="true"] {
 .cm-tooltip-lint .cm-diagnostic-error {
   border-left: 3px solid var(--mdr-syntax-string);
   padding-left: var(--mdr-space-2);
+}
+
+/* ---- print: paper look ----
+   Printing always renders paper — white page, dark text, light code and
+   diagram colors — regardless of the active appearance, so the dark token
+   values are reset here (this block wins on source order). The reading font
+   carries over so print matches what was on screen. */
+
+@media print {
+  :root {
+    --mdr-color-bg: #ffffff;
+    --mdr-color-bg-elevated: #f5f5f4;
+    --mdr-color-bg-sidebar: #f2f1ee;
+
+    --mdr-color-fg: #1d1d1f;
+    --mdr-color-fg-secondary: #56565c;
+    --mdr-color-fg-muted: #8e8e93;
+
+    --mdr-color-accent: #007aff;
+    --mdr-color-accent-fg: #ffffff;
+    --mdr-color-separator: rgba(0, 0, 0, 0.09);
+
+    --mdr-syntax-keyword: #ad3da4;
+    --mdr-syntax-string: #d12f1b;
+    --mdr-syntax-comment: #707f8c;
+    --mdr-syntax-constant: #272ad8;
+    --mdr-syntax-entity: #3e8087;
+
+    --mdr-content-tint-default: var(--mdr-color-fg);
+    --mdr-content-tint-sepia: #5b4636;
+    --mdr-content-tint-slate: #3f4c5d;
+    --mdr-content-tint-high-contrast: #000000;
+  }
+
+  /* App chrome: nothing but the reading pane reaches paper. */
+  .mdr-toolbar,
+  .mdr-tabstrip,
+  .mdr-sidebar-region,
+  .mdr-sidebar-resizer,
+  .mdr-divider,
+  .mdr-findbar,
+  .mdr-sheet-backdrop,
+  .mdr-update-notice,
+  .mdr-pane:not([data-pane-id="reader"]) {
+    display: none !important;
+  }
+
+  /* The frame is sized to the window on screen; on paper it must flow and
+     grow with the content instead of scrolling inside fixed heights. */
+  html,
+  body,
+  #root,
+  .mdr-app,
+  .mdr-body,
+  .mdr-content,
+  .mdr-main-region,
+  .mdr-split,
+  .mdr-split-slot,
+  .mdr-pane {
+    display: block;
+    height: auto;
+    min-height: 0;
+    max-height: none;
+    overflow: visible;
+  }
+
+  .mdr-pane {
+    /* Size containment would clip the pane to the page box. */
+    container-type: normal;
+    box-shadow: none;
+  }
+
+  .mdr-reader {
+    background: #ffffff;
+    color: var(--mdr-content-tint);
+    max-inline-size: none;
+    padding: 0;
+  }
+
+  /* Focus mode dims and viewport-pads the document on screen; neither
+     belongs on paper. */
+  .mdr-reader[data-focus-mode="true"] {
+    padding-block: 0;
+  }
+
+  .mdr-reader[data-focus-mode="true"] [data-focus-unit] {
+    opacity: 1;
+  }
+
+  /* Keep code, tables and diagrams whole, and keep their light backgrounds
+     (browsers drop them otherwise). */
+  .mdr-reader pre,
+  .mdr-reader table,
+  .mdr-reader figure,
+  .mdr-reader .mdr-mermaid {
+    break-inside: avoid;
+    overflow: visible;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+
+  .mdr-reader h1,
+  .mdr-reader h2,
+  .mdr-reader h3,
+  .mdr-reader h4 {
+    break-after: avoid;
+  }
+
+  .mdr-reader a {
+    color: inherit;
+    text-decoration: underline;
+  }
 }

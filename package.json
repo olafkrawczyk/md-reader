@@ -49,7 +49,8 @@
     "test:quickopen": "node tests/quick-open.mjs",
     "test:quickopen:ui": "node tests/quick-open-ui.mjs",
     "test:updates": "node tests/updates-and-dblclick.mjs",
-    "test:cliopen": "node tests/cli-open-status.mjs"
+    "test:cliopen": "node tests/cli-open-status.mjs",
+    "test:print": "node tests/print-css.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.3",
