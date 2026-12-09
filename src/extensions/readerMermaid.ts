@@ -25,6 +25,49 @@ interface Block {
 const figureSources = new WeakMap<Element, string>();
 let instance = 0;
 
+// Export needs every diagram of a long document rendered at once, plus a way
+// to wait for the last one. Both live at module level; the readers subscribe.
+let eager = false;
+const eagerListeners = new Set<() => void>();
+let inFlight = 0;
+const waiters: Array<() => void> = [];
+
+/** While on, mounted readers queue every block at once instead of observing the viewport. */
+export function setEagerDiagrams(on: boolean): void {
+  if (eager === on) return;
+  eager = on;
+  for (const listener of [...eagerListeners]) listener();
+}
+
+function subscribeEager(listener: () => void): () => void {
+  eagerListeners.add(listener);
+  return () => {
+    eagerListeners.delete(listener);
+  };
+}
+
+function eagerDiagrams(): boolean {
+  return eager;
+}
+
+function renderDone(count: number): void {
+  inFlight = Math.max(0, inFlight - count);
+  if (inFlight === 0) {
+    for (const waiter of waiters.splice(0)) waiter();
+  }
+}
+
+/** Resolves once no render is queued or in flight anywhere — on errors as well as successes. */
+export async function diagramsSettled(): Promise<void> {
+  // One frame first, so the renders a just-flipped eager flag or appearance is
+  // about to queue are counted before the counter is read.
+  await new Promise((resolve) => {
+    window.requestAnimationFrame(resolve);
+  });
+  if (inFlight === 0) return;
+  await new Promise<void>((resolve) => waiters.push(resolve));
+}
+
 export function isMermaidCode(code: Element): boolean {
   return isMermaidInfo(/language-(\S+)/.exec(code.className)?.[1] ?? "");
 }
@@ -98,6 +141,7 @@ export function useMermaidDiagrams(
   renderMermaid: RenderMermaid | null,
 ): void {
   const appearance = useSyncExternalStore(subscribeAppearance, effectiveAppearance);
+  const eagerMode = useSyncExternalStore(subscribeEager, eagerDiagrams);
   // Last good svg per block index, for the stale render while an edit is broken.
   // ponytail: keyed by position, so inserting a diagram above another can
   // briefly show a neighbour's stale render until the new one lands.
@@ -154,7 +198,7 @@ export function useMermaidDiagrams(
     }
     // apply closes over refs only; re-running per html/appearance is the point.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [html, renderMermaid, appearance]);
+  }, [html, renderMermaid, appearance, eagerMode]);
 
   useEffect(() => {
     const container = containerRef.current;
@@ -166,19 +210,36 @@ export function useMermaidDiagrams(
     let observer: IntersectionObserver | null = null;
     const queue: Block[] = [];
     let draining = false;
+    // Renders this effect owes the settle counter; cleanup pays off the rest.
+    let owed = 0;
+
+    const enqueue = (block: Block): void => {
+      queue.push(block);
+      owed += 1;
+      inFlight += 1;
+    };
 
     const drain = async (): Promise<void> => {
       if (draining) return;
       draining = true;
       for (let block = queue.shift(); block !== undefined; block = queue.shift()) {
-        const result = await renderMermaid.render(block.source, appearance);
+        const result = await renderMermaid
+          .render(block.source, appearance)
+          .catch((error: unknown) => ({ error: String(error) }));
         if (cancelled) return;
+        owed -= 1;
+        renderDone(1);
         if (block.element.isConnected) apply(block, result);
       }
       draining = false;
     };
 
     const start = (): void => {
+      if (eagerMode) {
+        for (const block of blocks) enqueue(block);
+        void drain();
+        return;
+      }
       const byElement = new Map(blocks.map((b) => [b.element, b]));
       observer = new IntersectionObserver(
         (entries) => {
@@ -186,7 +247,7 @@ export function useMermaidDiagrams(
             const block = byElement.get(entry.target);
             if (!entry.isIntersecting || block === undefined) continue;
             observer?.unobserve(entry.target);
-            queue.push(block);
+            enqueue(block);
           }
           void drain();
         },
@@ -195,12 +256,21 @@ export function useMermaidDiagrams(
       for (const block of blocks) observer.observe(block.element);
     };
 
-    const timer = window.setTimeout(start, edit ? EDIT_DEBOUNCE_MS : 0);
+    // Eager starts synchronously: the export awaits the counter, so its renders
+    // must be counted before it looks.
+    let timer = 0;
+    if (eagerMode) {
+      start();
+    } else {
+      timer = window.setTimeout(start, edit ? EDIT_DEBOUNCE_MS : 0);
+    }
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
       observer?.disconnect();
+      renderDone(owed);
+      owed = 0;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [html, renderMermaid, appearance]);
+  }, [html, renderMermaid, appearance, eagerMode]);
 }

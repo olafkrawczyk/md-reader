@@ -40,6 +40,7 @@
     "test:mermaid:service": "node tests/mermaid-service.mjs",
     "test:mermaid:editor": "node tests/mermaid-editor.mjs",
     "test:mermaid:lazy": "node tests/mermaid-lazy.mjs",
+    "test:mermaid:eager": "node tests/mermaid-eager.mjs",
     "test:menu": "node tests/menu-actions.mjs",
     "test:webkit": "node tests/webkit-apis.mjs",
     "test:session": "node tests/session-restore.mjs",
