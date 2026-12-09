@@ -80,6 +80,7 @@ fn report_spike_result(attempt: SpikeAttemptReport) {
 
 mod cli;
 mod menu;
+mod pdf;
 mod recents;
 mod workspace;
 
@@ -111,6 +112,9 @@ pub fn run() {
             cli::take_pending_cli_open,
             cli::terminal_setup,
             menu::set_workspace_menu_enabled,
+            menu::set_document_menu_enabled,
+            pdf::export_pdf,
+            pdf::print_document,
             workspace::activate_workspace,
             workspace::set_ignored_directories,
             workspace::read_dir_tree,

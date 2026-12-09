@@ -6,12 +6,19 @@ const OPEN_FOLDER_ID: &str = "open-folder";
 const NEW_FILE_ID: &str = "new-file";
 const NEW_FOLDER_ID: &str = "new-folder";
 const OPEN_RECENT_PREFIX: &str = "open-recent:";
+const EXPORT_PDF_ID: &str = "export-pdf";
+const PRINT_ID: &str = "print";
 const SHOW_SHORTCUTS_ID: &str = "show-shortcuts";
 
 struct WorkspaceMenuState {
     new_file: MenuItem<tauri::Wry>,
     new_folder: MenuItem<tauri::Wry>,
     open_recent: Option<Submenu<tauri::Wry>>,
+}
+
+struct DocumentMenuState {
+    export_pdf: MenuItem<tauri::Wry>,
+    print: MenuItem<tauri::Wry>,
 }
 
 /// Rebuilds the Open Recent submenu's items from the current recents list.
@@ -56,6 +63,10 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
         Some("Shift+CmdOrCtrl+N"),
     )?;
 
+    // No accelerators: both items are menu-only by design.
+    let export_pdf = MenuItem::with_id(app, EXPORT_PDF_ID, "Export as PDF…", false, None::<&str>)?;
+    let print = MenuItem::with_id(app, PRINT_ID, "Print…", false, None::<&str>)?;
+
     let open_recent = Submenu::new(app, "Open Recent", true)?;
 
     let file_menu = SubmenuBuilder::new(app, "File")
@@ -63,6 +74,9 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
         .item(&open_recent)
         .item(&new_file)
         .item(&new_folder)
+        .separator()
+        .item(&export_pdf)
+        .item(&print)
         .build()?;
 
     let app_menu = SubmenuBuilder::new(app, "md-reader")
@@ -118,12 +132,21 @@ pub fn init(app: &AppHandle) -> tauri::Result<()> {
         new_folder,
         open_recent: Some(open_recent),
     });
+    app.manage(DocumentMenuState { export_pdf, print });
     refresh_recents(app);
 
     use tauri::Emitter;
     app.on_menu_event(|app, event| {
         let id = event.id().0.as_str();
-        if matches!(id, OPEN_FOLDER_ID | NEW_FILE_ID | NEW_FOLDER_ID | SHOW_SHORTCUTS_ID)
+        if matches!(
+            id,
+            OPEN_FOLDER_ID
+                | NEW_FILE_ID
+                | NEW_FOLDER_ID
+                | EXPORT_PDF_ID
+                | PRINT_ID
+                | SHOW_SHORTCUTS_ID
+        )
             || id.starts_with(OPEN_RECENT_PREFIX)
         {
             let _ = app.emit(MENU_ACTION_EVENT, id);
@@ -144,5 +167,13 @@ pub fn set_workspace_menu_enabled(app: tauri::AppHandle, enabled: bool) {
     if let Some(state) = app.try_state::<WorkspaceMenuState>() {
         let _ = state.new_file.set_enabled(enabled);
         let _ = state.new_folder.set_enabled(enabled);
+    }
+}
+
+#[tauri::command]
+pub fn set_document_menu_enabled(app: tauri::AppHandle, enabled: bool) {
+    if let Some(state) = app.try_state::<DocumentMenuState>() {
+        let _ = state.export_pdf.set_enabled(enabled);
+        let _ = state.print.set_enabled(enabled);
     }
 }
