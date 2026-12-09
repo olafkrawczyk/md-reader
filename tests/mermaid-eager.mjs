@@ -113,6 +113,7 @@ const DOCS = {
   // Fresh sources: cached renders are re-applied regardless of the viewport,
   // so the lazy check needs diagrams the service has never seen.
   "long2.md": longDoc("L"),
+  "long3.md": longDoc("R"),
   "plain.md": ["# Plain", "", "No diagrams here."].join("\n"),
   "error.md": ["# Error", "", fence("flowchart TD\n  OK-->FINE"), "", fence("graph TD; A--")].join("\n"),
 };
@@ -140,6 +141,39 @@ check("eager renders every diagram and settle waits for it", async (page) => {
   const { figures, pending } = await counts(page);
   assert(figures === 6, `expected 6 rendered diagrams, got ${figures}`);
   assert(pending === 0, `expected no unrendered mermaid blocks, got ${pending}`);
+});
+
+// The export flow flips appearance and eager, then immediately awaits settle:
+// React has not flushed its effects yet, so a zero in-flight count at that
+// moment must not count as settled.
+check("settle survives a flag flip in the same task", async (page) => {
+  await openDoc(page, "long3.md");
+  const ok = await page.evaluate(async () => {
+    window.__mdrTest.setEagerDiagrams(true);
+    await window.__mdrTest.diagramsSettled();
+    return {
+      figures: document.querySelectorAll(".mdr-reader figure.mdr-mermaid svg").length,
+      pending: document.querySelectorAll(".mdr-reader pre code.language-mermaid").length,
+    };
+  });
+  assert(ok.figures === 6 && ok.pending === 0, `after flag flip: ${JSON.stringify(ok)}`);
+
+  // Same race through the appearance switch the export does before printing.
+  const dark = await page.evaluate(async () => {
+    const theme = await import("/src/core/theme/appearance.ts");
+    theme.setAppearanceMode("dark");
+    await window.__mdrTest.diagramsSettled();
+    return {
+      figures: document.querySelectorAll(".mdr-reader figure.mdr-mermaid svg").length,
+      pending: document.querySelectorAll(".mdr-reader pre code.language-mermaid").length,
+    };
+  });
+  assert(dark.figures === 6 && dark.pending === 0, `after appearance flip: ${JSON.stringify(dark)}`);
+  await page.evaluate(async () => {
+    const theme = await import("/src/core/theme/appearance.ts");
+    theme.setAppearanceMode("auto");
+    await window.__mdrTest.diagramsSettled();
+  });
 });
 
 check("settles with zero diagrams", async (page) => {

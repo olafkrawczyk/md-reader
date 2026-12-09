@@ -57,15 +57,27 @@ function renderDone(count: number): void {
   }
 }
 
+const frame = (): Promise<void> =>
+  new Promise((resolve) => {
+    window.requestAnimationFrame(() => resolve());
+  });
+
 /** Resolves once no render is queued or in flight anywhere — on errors as well as successes. */
 export async function diagramsSettled(): Promise<void> {
-  // One frame first, so the renders a just-flipped eager flag or appearance is
-  // about to queue are counted before the counter is read.
-  await new Promise((resolve) => {
-    window.requestAnimationFrame(resolve);
-  });
-  if (inFlight === 0) return;
-  await new Promise<void>((resolve) => waiters.push(resolve));
+  // A caller that has just flipped eager or appearance has not had its effects
+  // flushed yet, so a zero counter proves nothing. Only an empty counter that
+  // survives IDLE_FRAMES consecutive frames counts as settled; any work found
+  // is awaited and then re-checked the same way.
+  const IDLE_FRAMES = 3;
+  for (let idle = 0; idle < IDLE_FRAMES; ) {
+    await frame();
+    if (inFlight === 0) {
+      idle += 1;
+      continue;
+    }
+    idle = 0;
+    await new Promise<void>((resolve) => waiters.push(resolve));
+  }
 }
 
 export function isMermaidCode(code: Element): boolean {
@@ -222,16 +234,34 @@ export function useMermaidDiagrams(
     const drain = async (): Promise<void> => {
       if (draining) return;
       draining = true;
-      for (let block = queue.shift(); block !== undefined; block = queue.shift()) {
-        const result = await renderMermaid
-          .render(block.source, appearance)
-          .catch((error: unknown) => ({ error: String(error) }));
-        if (cancelled) return;
-        owed -= 1;
-        renderDone(1);
-        if (block.element.isConnected) apply(block, result);
+      try {
+        for (let block = queue.shift(); block !== undefined; block = queue.shift()) {
+          const result = await renderMermaid
+            .render(block.source, appearance)
+            .catch((error: unknown) => ({ error: String(error) }));
+          if (cancelled) {
+            // Cleanup already paid `owed` for the whole remaining queue.
+            draining = false;
+            return;
+          }
+          try {
+            if (block.element.isConnected) apply(block, result);
+          } finally {
+            owed -= 1;
+            renderDone(1);
+          }
+        }
+        draining = false;
+      } finally {
+        // A throw out of apply must not strand the rest of the queue's counts.
+        if (draining) {
+          const stranded = queue.length;
+          queue.length = 0;
+          owed -= stranded;
+          renderDone(stranded);
+          draining = false;
+        }
       }
-      draining = false;
     };
 
     const start = (): void => {
