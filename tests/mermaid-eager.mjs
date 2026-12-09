@@ -114,6 +114,7 @@ const DOCS = {
   // so the lazy check needs diagrams the service has never seen.
   "long2.md": longDoc("L"),
   "long3.md": longDoc("R"),
+  "long4.md": longDoc("F"),
   "plain.md": ["# Plain", "", "No diagrams here."].join("\n"),
   "error.md": ["# Error", "", fence("flowchart TD\n  OK-->FINE"), "", fence("graph TD; A--")].join("\n"),
 };
@@ -148,14 +149,25 @@ check("eager renders every diagram and settle waits for it", async (page) => {
 // moment must not count as settled.
 check("settle survives a flag flip in the same task", async (page) => {
   await openDoc(page, "long3.md");
-  const ok = await page.evaluate(async () => {
-    window.__mdrTest.setEagerDiagrams(true);
-    await window.__mdrTest.diagramsSettled();
-    return {
-      figures: document.querySelectorAll(".mdr-reader figure.mdr-mermaid svg").length,
-      pending: document.querySelectorAll(".mdr-reader pre code.language-mermaid").length,
-    };
-  });
+  // Heavy CPU throttling: React's re-render and effect flush take far longer
+  // than a few animation frames, so a settle that only waits for idle frames
+  // resolves before any diagram has been queued. The handshake does not.
+  const cdp = await page.context().newCDPSession(page);
+  await cdp.send("Emulation.setCPUThrottlingRate", { rate: 20 });
+  let ok;
+  try {
+    ok = await page.evaluate(async () => {
+      window.__mdrTest.setEagerDiagrams(true);
+      await window.__mdrTest.diagramsSettled();
+      return {
+        figures: document.querySelectorAll(".mdr-reader figure.mdr-mermaid svg").length,
+        pending: document.querySelectorAll(".mdr-reader pre code.language-mermaid").length,
+      };
+    });
+  } finally {
+    await cdp.send("Emulation.setCPUThrottlingRate", { rate: 1 });
+    await cdp.detach();
+  }
   assert(ok.figures === 6 && ok.pending === 0, `after flag flip: ${JSON.stringify(ok)}`);
 
   // Same race through the appearance switch the export does before printing.
@@ -174,6 +186,35 @@ check("settle survives a flag flip in the same task", async (page) => {
     theme.setAppearanceMode("auto");
     await window.__mdrTest.diagramsSettled();
   });
+});
+
+// Pins the contract itself: settle must be a handshake with the readers, not a
+// wait for N quiet animation frames. With `requestAnimationFrame` stubbed out
+// (the browser does this for real whenever the window is occluded, hidden, or
+// in a background space — exactly where a long export can end up), a
+// frame-counting implementation never resolves at all.
+check("settle does not depend on animation frames", async (page) => {
+  await openDoc(page, "long4.md");
+  const ok = await page.evaluate(async () => {
+    const realRaf = window.requestAnimationFrame.bind(window);
+    window.requestAnimationFrame = () => 0;
+    try {
+      window.__mdrTest.setEagerDiagrams(true);
+      const settled = window.__mdrTest.diagramsSettled().then(() => "settled");
+      const timeout = new Promise((r) => setTimeout(() => r("timeout"), 20000));
+      const outcome = await Promise.race([settled, timeout]);
+      return {
+        outcome,
+        figures: document.querySelectorAll(".mdr-reader figure.mdr-mermaid svg").length,
+        pending: document.querySelectorAll(".mdr-reader pre code.language-mermaid").length,
+      };
+    } finally {
+      window.requestAnimationFrame = realRaf;
+    }
+  });
+  assert(ok.outcome === "settled", `diagramsSettled never resolved without frames: ${JSON.stringify(ok)}`);
+  assert(ok.figures === 6 && ok.pending === 0, `settled too early: ${JSON.stringify(ok)}`);
+  await page.evaluate(() => window.__mdrTest.setEagerDiagrams(false));
 });
 
 check("settles with zero diagrams", async (page) => {

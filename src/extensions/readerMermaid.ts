@@ -27,22 +27,39 @@ let instance = 0;
 
 // Export needs every diagram of a long document rendered at once, plus a way
 // to wait for the last one. Both live at module level; the readers subscribe.
+//
+// Settling is a handshake, not a timeout: `epoch` counts the eager/appearance
+// changes a reader has to react to, every mounted reader reports the epoch its
+// last effect pass queued blocks for, and settle needs all readers caught up
+// *and* an empty render counter. No frame counting, so a caller can flip eager
+// and await in the same task however long React takes to flush.
 let eager = false;
-const eagerListeners = new Set<() => void>();
+let epoch = 0;
+const epochListeners = new Set<() => void>();
+/** One entry per mounted reader; `seen` is the epoch its effect last processed. */
+const readers = new Set<{ seen: number }>();
 let inFlight = 0;
 const waiters: Array<() => void> = [];
+
+function bumpEpoch(): void {
+  epoch += 1;
+  for (const listener of [...epochListeners]) listener();
+}
 
 /** While on, mounted readers queue every block at once instead of observing the viewport. */
 export function setEagerDiagrams(on: boolean): void {
   if (eager === on) return;
   eager = on;
-  for (const listener of [...eagerListeners]) listener();
+  bumpEpoch();
 }
 
-function subscribeEager(listener: () => void): () => void {
-  eagerListeners.add(listener);
+// An appearance switch re-renders every diagram, so it is an epoch too.
+subscribeAppearance(bumpEpoch);
+
+function subscribeEpoch(listener: () => void): () => void {
+  epochListeners.add(listener);
   return () => {
-    eagerListeners.delete(listener);
+    epochListeners.delete(listener);
   };
 }
 
@@ -50,34 +67,33 @@ function eagerDiagrams(): boolean {
   return eager;
 }
 
-function renderDone(count: number): void {
-  inFlight = Math.max(0, inFlight - count);
-  if (inFlight === 0) {
+function currentEpoch(): number {
+  return epoch;
+}
+
+function isSettled(): boolean {
+  if (inFlight !== 0) return false;
+  for (const reader of readers) {
+    if (reader.seen !== epoch) return false;
+  }
+  return true;
+}
+
+function notifySettled(): void {
+  if (isSettled()) {
     for (const waiter of waiters.splice(0)) waiter();
   }
 }
 
-const frame = (): Promise<void> =>
-  new Promise((resolve) => {
-    window.requestAnimationFrame(() => resolve());
-  });
+function renderDone(count: number): void {
+  inFlight = Math.max(0, inFlight - count);
+  notifySettled();
+}
 
-/** Resolves once no render is queued or in flight anywhere — on errors as well as successes. */
-export async function diagramsSettled(): Promise<void> {
-  // A caller that has just flipped eager or appearance has not had its effects
-  // flushed yet, so a zero counter proves nothing. Only an empty counter that
-  // survives IDLE_FRAMES consecutive frames counts as settled; any work found
-  // is awaited and then re-checked the same way.
-  const IDLE_FRAMES = 3;
-  for (let idle = 0; idle < IDLE_FRAMES; ) {
-    await frame();
-    if (inFlight === 0) {
-      idle += 1;
-      continue;
-    }
-    idle = 0;
-    await new Promise<void>((resolve) => waiters.push(resolve));
-  }
+/** Resolves once every reader has reacted to the current state and no render is queued or in flight. */
+export function diagramsSettled(): Promise<void> {
+  if (isSettled()) return Promise.resolve();
+  return new Promise<void>((resolve) => waiters.push(resolve));
 }
 
 export function isMermaidCode(code: Element): boolean {
@@ -153,7 +169,21 @@ export function useMermaidDiagrams(
   renderMermaid: RenderMermaid | null,
 ): void {
   const appearance = useSyncExternalStore(subscribeAppearance, effectiveAppearance);
-  const eagerMode = useSyncExternalStore(subscribeEager, eagerDiagrams);
+  const eagerMode = useSyncExternalStore(subscribeEpoch, eagerDiagrams);
+  // Depending on the epoch (not just the flag) re-runs the pass even when a
+  // change leaves `appearance` and `eagerMode` equal, so `seen` always catches
+  // up and settle cannot wait forever.
+  const epochNow = useSyncExternalStore(subscribeEpoch, currentEpoch);
+  const self = useRef<{ seen: number }>({ seen: -1 });
+
+  useEffect(() => {
+    const entry = self.current;
+    readers.add(entry);
+    return () => {
+      readers.delete(entry);
+      notifySettled();
+    };
+  }, []);
   // Last good svg per block index, for the stale render while an edit is broken.
   // ponytail: keyed by position, so inserting a diagram above another can
   // briefly show a neighbour's stale render until the new one lands.
@@ -210,12 +240,19 @@ export function useMermaidDiagrams(
     }
     // apply closes over refs only; re-running per html/appearance is the point.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [html, renderMermaid, appearance, eagerMode]);
+  }, [html, renderMermaid, appearance, epochNow]);
 
   useEffect(() => {
     const container = containerRef.current;
     const { blocks, edit } = pending.current;
+    // Recorded once this pass has queued everything the current epoch asks for
+    // (including the nothing-to-do case), which is what settle hands shake on.
+    const seen = (): void => {
+      self.current.seen = epochNow;
+      notifySettled();
+    };
     if (container === null || renderMermaid === null || blocks.length === 0) {
+      seen();
       return;
     }
     let cancelled = false;
@@ -294,6 +331,7 @@ export function useMermaidDiagrams(
     } else {
       timer = window.setTimeout(start, edit ? EDIT_DEBOUNCE_MS : 0);
     }
+    seen();
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
@@ -302,5 +340,5 @@ export function useMermaidDiagrams(
       owed = 0;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [html, renderMermaid, appearance, eagerMode]);
+  }, [html, renderMermaid, appearance, epochNow]);
 }
