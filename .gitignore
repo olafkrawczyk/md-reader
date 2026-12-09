@@ -17,3 +17,6 @@ src-tauri/gen/schemas/
 *.provisionprofile
 .npmrc
 .netrc
+
+.worktrees/
+.superpowers/
