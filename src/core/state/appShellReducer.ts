@@ -22,6 +22,7 @@ export interface AppShellState {
   readonly settingsOpen: boolean;
   readonly shortcutsOpen: boolean;
   readonly quickOpenOpen: boolean;
+  readonly exportOpen: boolean;
   readonly sidebar: SidebarState;
 }
 
@@ -35,6 +36,8 @@ export type AppShellAction =
   | { readonly type: "shortcutsClosed" }
   | { readonly type: "quickOpenOpened" }
   | { readonly type: "quickOpenClosed" }
+  | { readonly type: "exportOpened" }
+  | { readonly type: "exportClosed" }
   | { readonly type: "sidebarToggled" }
   | { readonly type: "sidebarResizeStarted" }
   | { readonly type: "sidebarResizeMoved"; readonly width: number }
@@ -53,6 +56,7 @@ export const initialAppShellState: AppShellState = {
   settingsOpen: false,
   shortcutsOpen: false,
   quickOpenOpen: false,
+  exportOpen: false,
   sidebar: { open: true, width: 240, resizing: false },
 };
 
@@ -79,6 +83,10 @@ export function appShellReducer(
       return { ...state, quickOpenOpen: true };
     case "quickOpenClosed":
       return { ...state, quickOpenOpen: false };
+    case "exportOpened":
+      return { ...state, exportOpen: true };
+    case "exportClosed":
+      return { ...state, exportOpen: false };
     case "sidebarToggled":
       return {
         ...state,

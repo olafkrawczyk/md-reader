@@ -20,6 +20,8 @@ import { useStoreSelection, useStoreValue } from "./core/state/storeHooks";
 import { SettingsPanel } from "./core/settings/SettingsPanel";
 import { ShortcutsPanel } from "./core/settings/ShortcutsPanel";
 import { QuickOpen } from "./core/ui/QuickOpen";
+import { ExportPdfPanel } from "./core/export/ExportPdfPanel";
+import { printDocument } from "./core/export/exportFlow";
 import { QuietButton } from "./core/ui/controls";
 import { FolderOpenIcon, SettingsIcon, SidebarIcon } from "./core/ui/icons";
 import { tabs } from "./core/tabs/tabStore";
@@ -58,7 +60,7 @@ function App(): JSX.Element {
   useCliOpenEvents(api, dispatch);
   useCloseGuardBinding(dispatch);
   useWindowCloseGuard(api);
-  useGlobalShortcuts(api, dispatch);
+  const flashStatus = useGlobalShortcuts(api, dispatch);
   useSidebarResize(shell.sidebar.resizing, dispatch);
   useSessionPersist(api);
 
@@ -82,6 +84,14 @@ function App(): JSX.Element {
     );
   }, [workspaceRoot]);
 
+  // Export as PDF… and Print… need a document to output.
+  const hasDocument = activeDocument !== null;
+  useEffect(() => {
+    invoke("set_document_menu_enabled", { enabled: hasDocument }).catch((err: unknown) => {
+      console.error("failed to sync menu enablement", err);
+    });
+  }, [hasDocument]);
+
   // Idempotent binding; lives for the whole session.
   useEffect(() => tabs.attach(api.router), []);
 
@@ -90,6 +100,7 @@ function App(): JSX.Element {
   const closeSettings = useCallback(() => dispatch({ type: "settingsClosed" }), [dispatch]);
   const closeShortcuts = useCallback(() => dispatch({ type: "shortcutsClosed" }), [dispatch]);
   const closeQuickOpen = useCallback(() => dispatch({ type: "quickOpenClosed" }), [dispatch]);
+  const closeExport = useCallback(() => dispatch({ type: "exportClosed" }), [dispatch]);
 
   const handleOpenFolder = useCallback(() => {
     open({ directory: true, multiple: false })
@@ -133,6 +144,21 @@ function App(): JSX.Element {
   useEffect(
     () => registerMenuAction("open-recent", openRecentFolder),
     [openRecentFolder],
+  );
+
+  useEffect(
+    () => registerMenuAction("export-pdf", () => dispatch({ type: "exportOpened" })),
+    [dispatch],
+  );
+
+  useEffect(
+    () =>
+      registerMenuAction("print", () => {
+        printDocument(api).catch((err: unknown) => {
+          dispatch({ type: "statusShown", message: { text: String(err), tone: "error" } });
+        });
+      }),
+    [dispatch],
   );
 
   useEffect(
@@ -330,6 +356,12 @@ function App(): JSX.Element {
         api={api}
         open={shell.quickOpenOpen}
         onClose={closeQuickOpen}
+      />
+      <ExportPdfPanel
+        api={api}
+        open={shell.exportOpen}
+        onClose={closeExport}
+        onStatus={flashStatus}
       />
       <CloseGuardDialog />
       {api.ui.bySlot("overlay").map((contribution) => (

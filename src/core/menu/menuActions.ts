@@ -12,6 +12,8 @@ export const menuActionIds = [
   "new-folder",
   "show-shortcuts",
   "open-recent",
+  "export-pdf",
+  "print",
 ] as const;
 export type MenuActionId = (typeof menuActionIds)[number];
 

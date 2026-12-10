@@ -47,4 +47,17 @@ import { registerMenuAction, dispatchMenuAction } from "../src/core/menu/menuAct
   unregister();
 }
 
+{
+  // Export as PDF… and Print… (src-tauri/src/menu.rs) reach their handlers.
+  for (const id of ["export-pdf", "print"]) {
+    let called = false;
+    const unregister = registerMenuAction(id, () => {
+      called = true;
+    });
+    dispatchMenuAction(id);
+    assert.equal(called, true, `${id} should reach its handler`);
+    unregister();
+  }
+}
+
 console.log("menuActions: all checks passed");

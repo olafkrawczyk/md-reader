@@ -243,7 +243,7 @@ export function useCliOpenEvents(
 export function useGlobalShortcuts(
   api: ExtensionApi,
   dispatch: Dispatch<AppShellAction>,
-): void {
+): (message: StatusMessage) => void {
   const searchUiRef = useRef<SearchUiController | null>(null);
   const explorerUiRef = useRef<ExplorerUiController | null>(null);
   const modeControllerRef = useRef<DocumentModeController | null>(null);
@@ -373,6 +373,8 @@ export function useGlobalShortcuts(
       }
     };
   }, []);
+
+  return flashStatus;
 }
 
 /** Sidebar resize: pointer x equals sidebar width because the sidebar
