@@ -671,6 +671,8 @@ function ReaderPane(api: ExtensionApi) {
       if (pending.length === 0) {
         return;
       }
+      // Export waits for this marker to clear before capturing the page.
+      container.setAttribute("data-highlighting", "");
 
       let cancelled = false;
       const template = window.document.createElement("template");
@@ -704,6 +706,8 @@ function ReaderPane(api: ExtensionApi) {
         }
         if (pending.length > 0 && !cancelled) {
           handle = idleStart(step);
+        } else if (pending.length === 0) {
+          container.removeAttribute("data-highlighting");
         }
       };
 
@@ -711,6 +715,7 @@ function ReaderPane(api: ExtensionApi) {
       return () => {
         cancelled = true;
         idleCancel(handle);
+        container.removeAttribute("data-highlighting");
       };
     }, [html, highlightCode]);
 

@@ -41,6 +41,10 @@ function tauriStubInit({ folderPath, files }) {
     figures: document.querySelectorAll(".mdr-reader figure.mdr-mermaid svg").length,
     pending: document.querySelectorAll(".mdr-reader pre code.language-mermaid").length,
     eager: window.__mdrTest.eagerDiagrams(),
+    shiki: document.querySelectorAll(".mdr-reader pre.shiki").length,
+    unhighlighted: document.querySelectorAll(".mdr-reader pre:not(.shiki) > code[class*='language-']:not(.language-mermaid)").length,
+    images: document.querySelectorAll(".mdr-reader img").length,
+    imagesComplete: [...document.querySelectorAll(".mdr-reader img")].every((img) => img.complete),
   });
   // A held command stays pending until the test calls `__release(command)`.
   const held = (command, value) =>
@@ -121,9 +125,18 @@ const diagramDoc = (tag) =>
     .map((i) => ["```mermaid", `flowchart TD\n  ${tag}${i}-->Z${tag}${i}`, "```", "", filler(`${tag}${i}`), ""].join("\n"))
     .join("\n");
 
+// The image is served slowly (see the route in main), so a capture that does
+// not wait for it sees `complete === false`.
+const SLOW_IMAGE = `${BASE}/slow-image.svg`;
+const codeBlocks = Array.from(
+  { length: 40 },
+  (_, i) => `\`\`\`python\ndef paper_${i}(x):\n    return [x * ${i} for _ in range(${i})]\n\`\`\``,
+).join("\n\n");
+
 const DOCS = {
   "Notes.md": `# Notes\n\n\`\`\`js\nconst a = 1;\n\`\`\`\n\n${diagramDoc("N")}`,
   "Print.md": `# Print\n\n${diagramDoc("P")}`,
+  "Paper.md": `# Paper\n\n![slow](${SLOW_IMAGE})\n\n${codeBlocks}\n`,
 };
 
 const calls = (page, command) =>
@@ -256,6 +269,51 @@ check("export from edit preset switches to read and restores", async (page) => {
   await page.getByRole("button", { name: "Switch to Reading (⌘E)" }).click();
 });
 
+check("export from edit preset waits for highlighting and images", async (page) => {
+  // Opened while editing, so the reader has never highlighted or loaded it.
+  await page.getByRole("button", { name: "Switch to Writing (⌘E)" }).click();
+  await page.locator(".mdr-explorer-row", { hasText: "Paper.md" }).click();
+  await page.waitForFunction(() => document.querySelector(".mdr-editor")?.textContent?.includes("def paper_0"));
+  await resetCalls(page);
+  await exportWith(page);
+  await page.locator(".mdr-status", { hasText: "Exported Paper.pdf" }).waitFor({ timeout: 15000 });
+  const [exp] = await calls(page, "export_pdf");
+  const { shiki, unhighlighted, images, imagesComplete } = exp.seen;
+  assert(shiki === 40 && unhighlighted === 0, `code at export: ${JSON.stringify(exp.seen)}`);
+  assert(images === 1 && imagesComplete, `images at export: ${JSON.stringify(exp.seen)}`);
+  assert((await mainPanes(page)) === "editor", `preset panes after ${await mainPanes(page)}`);
+  await page.getByRole("button", { name: "Switch to Reading (⌘E)" }).click();
+});
+
+check("a hung prepare times out and restores the screen", async (page) => {
+  await setMode(page, "dark");
+  const got = await page.evaluate(async () => {
+    const reader = document.querySelector(".mdr-reader");
+    // A highlighting pass that never finishes.
+    reader.setAttribute("data-highlighting", "");
+    const { withPaperView } = await import("/src/core/export/exportFlow.ts");
+    let ran = false;
+    let error = null;
+    try {
+      await withPaperView({}, async () => (ran = true), 300);
+    } catch (err) {
+      error = err.message;
+    }
+    reader.removeAttribute("data-highlighting");
+    return {
+      ran,
+      error,
+      appearance: document.documentElement.getAttribute("data-appearance"),
+      eager: window.__mdrTest.eagerDiagrams(),
+    };
+  });
+  assert(
+    JSON.stringify(got) ===
+      JSON.stringify({ ran: false, error: "Timed out preparing document for export", appearance: "dark", eager: false }),
+    `after timeout: ${JSON.stringify(got)}`,
+  );
+});
+
 // Print resolves only when the system panel closes: the paper view must hold
 // until then, then come back.
 async function printHeld(page) {
@@ -330,6 +388,14 @@ async function main() {
     const browser = await chromium.launch();
     const context = await browser.newContext({ locale: "en-US", viewport: { width: 1400, height: 900 } });
     await context.addInitScript(tauriStubInit, { folderPath: FOLDER, files: DOCS });
+    await context.route(SLOW_IMAGE, async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 1500));
+      await route.fulfill({
+        contentType: "image/svg+xml",
+        headers: { "Cache-Control": "no-store" },
+        body: '<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"/>',
+      });
+    });
     const page = await context.newPage();
     page.on("pageerror", (error) => pageErrors.push(error.message));
     await page.goto(BASE, { waitUntil: "networkidle" });

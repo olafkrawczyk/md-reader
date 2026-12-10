@@ -41,25 +41,62 @@ async function readerMounted(): Promise<void> {
   }
 }
 
+// A settle that never resolves must not strand the app in the paper view.
+const PREPARE_TIMEOUT_MS = 30_000;
+
+/** No code block waiting on the reader's idle highlighting pass, every image loaded. */
+function contentReady(): boolean {
+  const reader = document.querySelector(".mdr-reader");
+  return (
+    reader !== null &&
+    !reader.hasAttribute("data-highlighting") &&
+    Array.from(reader.querySelectorAll("img")).every((img) => img.complete)
+  );
+}
+
 /**
  * Runs `run` against a paper-ready reader: reader visible, light appearance,
- * every diagram rendered. The screen state comes back afterwards, whatever
- * `run` does.
+ * every diagram rendered, code highlighted, images loaded. The screen state
+ * comes back afterwards, whatever `run` does. `timeoutMs` is for tests.
  */
-export async function withPaperView<T>(api: ExtensionApi, run: () => Promise<T>): Promise<T> {
+export async function withPaperView<T>(
+  api: ExtensionApi,
+  run: () => Promise<T>,
+  timeoutMs = PREPARE_TIMEOUT_MS,
+): Promise<T> {
   const restorePreset =
     document.querySelector(".mdr-reader") === null ? api.layout.activePresetId : null;
   const mode = appearanceMode();
-  try {
+  let expired = false;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeout = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      expired = true;
+      reject(new Error("Timed out preparing document for export"));
+    }, timeoutMs);
+  });
+  const prepare = async (): Promise<void> => {
     if (restorePreset !== null) {
       api.layout.setPreset("read");
       await readerMounted();
+      // Past the cap, `finally` has already restored the screen state.
+      if (expired) return;
     }
     setAppearanceMode("light");
     setEagerDiagrams(true);
     await diagramsSettled();
     await nextFrame();
     await nextFrame();
+    while (!contentReady() && !expired) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+  };
+  try {
+    try {
+      await Promise.race([prepare(), timeout]);
+    } finally {
+      clearTimeout(timer);
+    }
     return await run();
   } finally {
     // ponytail: eager is only ever on inside this function, so off is the prior state.
