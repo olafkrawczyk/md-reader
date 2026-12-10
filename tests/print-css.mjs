@@ -98,11 +98,13 @@ const DOC = [
   "```javascript",
   "const greeting = \"hello\"; // comment",
   "console.log(greeting);",
+  `const long = "${"x".repeat(400)}";`,
   "```",
   "",
   "| Column A | Column B |",
   "| --- | --- |",
   "| one | two |",
+  `| ${"wide".repeat(150)} | ${"cell".repeat(150)} |`,
   "",
   "```mermaid",
   "flowchart LR",
@@ -200,6 +202,25 @@ check("code, tables and figures avoid page breaks", async (page) => {
     assert(value !== null, `expected a ${tag} in the printed document`);
     assert(value === "avoid", `expected ${tag} break-inside avoid, got ${value}`);
   }
+});
+
+check("long code lines and wide tables wrap inside the page", async (page) => {
+  const got = await page.evaluate(() => {
+    const reader = document.querySelector(".mdr-reader");
+    const pre = reader.querySelector("pre.shiki");
+    const table = reader.querySelector("table");
+    return {
+      pre: getComputedStyle(pre).whiteSpace,
+      code: getComputedStyle(pre.querySelector("code")).whiteSpace,
+      preOverflow: pre.scrollWidth - pre.clientWidth,
+      tableWidth: table.getBoundingClientRect().width,
+      reader: reader.clientWidth,
+    };
+  });
+  assert(got.pre === "pre-wrap", `expected pre white-space pre-wrap, got ${got.pre}`);
+  assert(got.code === "pre-wrap", `expected pre code white-space pre-wrap, got ${got.code}`);
+  assert(got.preOverflow <= 0, `expected no horizontal overflow in pre, got ${got.preOverflow}px`);
+  assert(got.tableWidth <= got.reader, `expected table width <= ${got.reader}, got ${got.tableWidth}`);
 });
 
 check("code tokens use the light shiki colours", async (page) => {

@@ -1921,6 +1921,24 @@ nav.mdr-explorer[data-drop="true"] {
     -webkit-print-color-adjust: exact;
   }
 
+  /* Paper has no horizontal scroll either: long code lines and wide tables
+     wrap inside the page box. */
+  .mdr-reader pre,
+  .mdr-reader pre code {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .mdr-reader table {
+    table-layout: fixed;
+    width: 100%;
+  }
+
+  .mdr-reader th,
+  .mdr-reader td {
+    overflow-wrap: anywhere;
+  }
+
   /* Paper has no horizontal scroll: wide diagrams and images scale to the
      measure instead of being truncated at the page edge. */
   .mdr-reader .mdr-mermaid svg,
