@@ -5,6 +5,7 @@
 //! CoreGraphics PDF context (real page content, not annotations), then renames
 //! the temp file onto the destination.
 
+#[cfg(target_os = "macos")]
 use std::path::Path;
 
 /// Paper dimensions in points, swapped for landscape.
@@ -19,6 +20,7 @@ fn paper_size(paper: &str, landscape: bool) -> Result<(f64, f64), String> {
 
 /// Stamps, then renames `tmp` onto `dest`. Any failure removes `tmp` and
 /// leaves `dest` untouched.
+#[cfg(target_os = "macos")]
 fn finish_export(tmp: &Path, dest: &Path, page_numbers: bool) -> Result<(), String> {
     let result = if page_numbers {
         stamp_page_numbers(tmp)
@@ -37,7 +39,8 @@ fn finish_export(tmp: &Path, dest: &Path, page_numbers: bool) -> Result<(), Stri
 #[cfg(target_os = "macos")]
 fn stamp_page_numbers(src: &Path) -> Result<(), String> {
     use objc2_core_foundation::{
-        CFAttributedString, CFDictionary, CFRetained, CFString, CFURLPathStyle, CFURL,
+        CFAttributedString, CFDictionary, CFRetained, CFString, CFURLPathStyle, CGAffineTransform,
+        CFURL,
     };
     use objc2_core_graphics::{
         CGColor, CGContext, CGPDFBox, CGPDFContextClose, CGPDFContextCreateWithURL, CGPDFDocument,
@@ -105,6 +108,9 @@ fn stamp_page_numbers(src: &Path) -> Result<(), String> {
                     std::ptr::null_mut(),
                 )
             };
+            // Page content may leave a non-identity text matrix behind.
+            let identity = CGAffineTransform { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx: 0.0, ty: 0.0 };
+            CGContext::set_text_matrix(Some(&context), identity);
             CGContext::set_text_position(
                 Some(&context),
                 media.origin.x + (media.size.width - width) / 2.0,
@@ -122,11 +128,6 @@ fn stamp_page_numbers(src: &Path) -> Result<(), String> {
         let _ = std::fs::remove_file(&stamped);
     }
     result
-}
-
-#[cfg(not(target_os = "macos"))]
-fn stamp_page_numbers(_src: &Path) -> Result<(), String> {
-    Err("unsupported platform".to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -220,6 +221,10 @@ mod mac {
         let operation = unsafe { webview.printOperationWithPrintInfo(&info) };
         operation.setShowsPrintPanel(false);
         operation.setShowsProgressPanel(false);
+        // A zero-frame print view yields blank pages on macOS 11+.
+        if let Some(view) = operation.view() {
+            view.setFrame(webview.bounds());
+        }
 
         let delegate = PrintDelegate::new(mtm, done);
         unsafe {
@@ -304,7 +309,8 @@ pub async fn export_pdf(
             }
         })
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(|err| err.to_string())
+        .and_then(|outcome| outcome);
 
         match outcome {
             Ok(()) => finish_export(&tmp, &dest, page_numbers),
