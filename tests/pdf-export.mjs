@@ -40,7 +40,14 @@ function tauriStubInit({ folderPath, files }) {
     appearance: document.documentElement.getAttribute("data-appearance"),
     figures: document.querySelectorAll(".mdr-reader figure.mdr-mermaid svg").length,
     pending: document.querySelectorAll(".mdr-reader pre code.language-mermaid").length,
+    eager: window.__mdrTest.eagerDiagrams(),
   });
+  // A held command stays pending until the test calls `__release(command)`.
+  const held = (command, value) =>
+    new Promise((resolve, reject) => {
+      window.__TAURI_INTERNALS__._held[command] = () =>
+        value === null ? resolve(null) : reject(value);
+    });
   window.__TAURI_INTERNALS__ = {
     metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main" } },
     _nextCallbackId: 0,
@@ -50,6 +57,8 @@ function tauriStubInit({ folderPath, files }) {
     // Test knobs: what the save dialog returns, and whether export_pdf fails.
     _savePath: `${folderPath}/Notes.pdf`,
     _exportError: null,
+    _hold: {},
+    _held: {},
     transformCallback(callback) {
       const T = window.__TAURI_INTERNALS__;
       const id = T._nextCallbackId++;
@@ -65,11 +74,12 @@ function tauriStubInit({ folderPath, files }) {
           T._calls.push({ command, args });
           return Promise.resolve(T._savePath);
         case "export_pdf":
-          T._calls.push({ command, args, seen: snapshot() });
-          return T._exportError === null ? Promise.resolve(null) : Promise.reject(T._exportError);
         case "print_document":
           T._calls.push({ command, args, seen: snapshot() });
-          return Promise.resolve(null);
+          if (T._hold[command]) return held(command, command === "export_pdf" ? T._exportError : null);
+          return command === "export_pdf" && T._exportError !== null
+            ? Promise.reject(T._exportError)
+            : Promise.resolve(null);
         case "set_document_menu_enabled":
           T._calls.push({ command, args });
           return Promise.resolve(null);
@@ -92,6 +102,11 @@ function tauriStubInit({ folderPath, files }) {
           return Promise.resolve(null);
       }
     },
+  };
+  window.__release = (command) => {
+    const T = window.__TAURI_INTERNALS__;
+    T._held[command]();
+    delete T._held[command];
   };
   window.__emitMenu = (id) => {
     const T = window.__TAURI_INTERNALS__;
@@ -144,9 +159,15 @@ async function openDoc(page, name) {
 check("defaults", async (page) => {
   const got = await page.evaluate(async () => {
     const m = await import("/src/core/export/exportFlow.ts");
-    return [m.defaultPaper("en-US"), m.defaultPaper("pl-PL"), m.defaultPaper("en"), m.pdfFileName("/a/b/Notes.md")];
+    return [
+      m.defaultPaper("en-US"),
+      m.defaultPaper("pl-PL"),
+      m.defaultPaper("en"),
+      m.defaultPaper("en-GB-u-ca-gregory"),
+      m.pdfFileName("/a/b/Notes.md"),
+    ];
   });
-  assert(JSON.stringify(got) === JSON.stringify(["letter", "a4", "a4", "Notes.pdf"]), `got ${got}`);
+  assert(JSON.stringify(got) === JSON.stringify(["letter", "a4", "a4", "a4", "Notes.pdf"]), `got ${got}`);
 });
 
 check("menu enabled once a document is open", async (page) => {
@@ -235,16 +256,64 @@ check("export from edit preset switches to read and restores", async (page) => {
   await page.getByRole("button", { name: "Switch to Reading (⌘E)" }).click();
 });
 
+// Print resolves only when the system panel closes: the paper view must hold
+// until then, then come back.
+async function printHeld(page) {
+  await resetCalls(page);
+  await page.evaluate(() => (window.__TAURI_INTERNALS__._hold.print_document = true));
+  await page.evaluate(() => window.__emitMenu("print"));
+  await page.waitForFunction(() => window.__TAURI_INTERNALS__._held.print_document !== undefined);
+  const [print] = await calls(page, "print_document");
+  await page.waitForTimeout(300);
+  const during = await page.evaluate(() => ({
+    reader: document.querySelector(".mdr-reader") !== null,
+    appearance: document.documentElement.getAttribute("data-appearance"),
+    eager: window.__mdrTest.eagerDiagrams(),
+  }));
+  assert(
+    during.reader && during.appearance === "light" && during.eager,
+    `paper view dropped while print pending: ${JSON.stringify(during)}`,
+  );
+  await page.evaluate(() => {
+    window.__TAURI_INTERNALS__._hold.print_document = false;
+    window.__release("print_document");
+  });
+  await page.waitForFunction(() => document.documentElement.getAttribute("data-appearance") === "dark");
+  assert(!(await page.evaluate(() => window.__mdrTest.eagerDiagrams())), "eager still on after print");
+  return print;
+}
+
 check("print", async (page) => {
   // Fresh diagrams (nothing cached) in dark mode: print must wait for all three.
   await openDoc(page, "Print.md");
-  await resetCalls(page);
-  await page.evaluate(() => window.__emitMenu("print"));
-  await page.waitForFunction(() => window.__TAURI_INTERNALS__._calls.some((c) => c.command === "print_document"));
-  const [print] = await calls(page, "print_document");
+  const print = await printHeld(page);
   assert(print.seen.appearance === "light", `print ran in ${print.seen.appearance}`);
   assert(print.seen.figures === 3 && print.seen.pending === 0, `diagrams at print: ${JSON.stringify(print.seen)}`);
-  await page.waitForFunction(() => document.documentElement.getAttribute("data-appearance") === "dark");
+});
+
+check("print from edit preset", async (page) => {
+  await page.getByRole("button", { name: "Switch to Writing (⌘E)" }).click();
+  const print = await printHeld(page);
+  assert(print.seen.reader, "no .mdr-reader mounted while print_document ran");
+  assert((await mainPanes(page)) === "editor", `preset panes after ${await mainPanes(page)}`);
+  await page.getByRole("button", { name: "Switch to Reading (⌘E)" }).click();
+});
+
+check("print during an export is ignored", async (page) => {
+  await resetCalls(page);
+  await page.evaluate(() => (window.__TAURI_INTERNALS__._hold.export_pdf = true));
+  await exportWith(page);
+  await page.waitForFunction(() => window.__TAURI_INTERNALS__._held.export_pdf !== undefined);
+  await page.evaluate(() => window.__emitMenu("print"));
+  await page.waitForTimeout(300);
+  await page.evaluate(() => {
+    window.__TAURI_INTERNALS__._hold.export_pdf = false;
+    window.__release("export_pdf");
+  });
+  await page.locator(".mdr-status", { hasText: "Exported Print.pdf" }).waitFor();
+  assert((await calls(page, "print_document")).length === 0, "print_document invoked during export");
+  assert((await calls(page, "plugin:dialog|save")).length === 1, "more than one save dialog");
+  assert((await appearance(page)) === "dark", `appearance after ${await appearance(page)}`);
   await setMode(page, "auto");
 });
 

@@ -14,7 +14,12 @@ export interface ExportOptions {
 
 /** Letter in the US and Canada, A4 everywhere else (and when no region is given). */
 export function defaultPaper(language: string): Paper {
-  return /-(US|CA)(-|$)/i.test(language) ? "letter" : "a4";
+  // Region subtags sit before the first singleton (`-u-`, `-x-`); extensions
+  // after it (`-u-ca-gregory`) are not regions.
+  const subtags = language.split("-");
+  const singleton = subtags.findIndex((tag) => tag.length === 1);
+  const regions = subtags.slice(1, singleton === -1 ? undefined : singleton);
+  return regions.some((tag) => /^(US|CA)$/i.test(tag)) ? "letter" : "a4";
 }
 
 export function pdfFileName(docPath: string): string {
@@ -66,27 +71,46 @@ export async function withPaperView<T>(api: ExtensionApi, run: () => Promise<T>)
   }
 }
 
+// One export or print at a time: a second paper-view run would capture the
+// first one's light appearance as the state to restore.
+let busy = false;
+
+async function exclusive<T>(ignored: T, task: () => Promise<T>): Promise<T> {
+  if (busy) {
+    return ignored;
+  }
+  busy = true;
+  try {
+    return await task();
+  } finally {
+    busy = false;
+  }
+}
+
 /** Asks for a destination first, so a cancel leaves the screen untouched. */
-export async function exportPdf(
+export function exportPdf(
   api: ExtensionApi,
   opts: ExportOptions,
 ): Promise<"saved" | "cancelled"> {
-  const doc = api.router.active;
-  if (doc === null) {
-    throw new Error("No document is open.");
-  }
-  const folder = doc.path.slice(0, doc.path.lastIndexOf("/"));
-  const path = await save({
-    defaultPath: `${folder}/${pdfFileName(doc.path)}`,
-    filters: [{ name: "PDF", extensions: ["pdf"] }],
+  return exclusive<"saved" | "cancelled">("cancelled", async () => {
+    const doc = api.router.active;
+    if (doc === null) {
+      throw new Error("No document is open.");
+    }
+    const folder = doc.path.slice(0, doc.path.lastIndexOf("/"));
+    const path = await save({
+      defaultPath: `${folder}/${pdfFileName(doc.path)}`,
+      filters: [{ name: "PDF", extensions: ["pdf"] }],
+    });
+    if (path === null) {
+      return "cancelled";
+    }
+    await withPaperView(api, () => invoke("export_pdf", { path, ...opts }));
+    return "saved";
   });
-  if (path === null) {
-    return "cancelled";
-  }
-  await withPaperView(api, () => invoke("export_pdf", { path, ...opts }));
-  return "saved";
 }
 
+/** Resolves once the system print panel is done (printed or cancelled). */
 export function printDocument(api: ExtensionApi): Promise<void> {
-  return withPaperView(api, () => invoke<void>("print_document"));
+  return exclusive(undefined, () => withPaperView(api, () => invoke<void>("print_document")));
 }

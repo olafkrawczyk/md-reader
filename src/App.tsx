@@ -155,10 +155,10 @@ function App(): JSX.Element {
     () =>
       registerMenuAction("print", () => {
         printDocument(api).catch((err: unknown) => {
-          dispatch({ type: "statusShown", message: { text: String(err), tone: "error" } });
+          flashStatus({ text: String(err), tone: "error" });
         });
       }),
-    [dispatch],
+    [flashStatus],
   );
 
   useEffect(

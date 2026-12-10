@@ -143,7 +143,7 @@ mod mac {
     use objc2_web_kit::WKWebView;
     use std::cell::Cell;
     use std::ffi::c_void;
-    use std::path::Path;
+    use std::path::PathBuf;
     use std::sync::mpsc::Sender;
 
     define_class!(
@@ -172,14 +172,20 @@ mod mac {
         }
     }
 
-    /// Runs the save-as-PDF print operation for `webview` into `tmp`, reporting
-    /// success through `done`. Must be called on the main thread.
-    pub fn run_print_to_file(
+    /// Export target: write to `tmp` at a fixed paper size, no panels.
+    pub struct FileJob {
+        pub tmp: PathBuf,
+        pub size: (f64, f64),
+        pub landscape: bool,
+    }
+
+    /// Runs the webview print operation, reporting success through `done`.
+    /// `Some(job)` saves silently to a file; `None` shows the system print
+    /// panel. Must be called on the main thread.
+    pub fn run_print(
         webview_ptr: *mut c_void,
         ns_window_ptr: *mut c_void,
-        tmp: &Path,
-        size: (f64, f64),
-        landscape: bool,
+        job: Option<&FileJob>,
         done: Sender<bool>,
     ) -> Result<(), String> {
         let mtm = MainThreadMarker::new().ok_or_else(|| "not on the main thread".to_string())?;
@@ -191,12 +197,6 @@ mod mac {
         let window: &objc2_app_kit::NSWindow = unsafe { &*(ns_window_ptr as *const _) };
 
         let info = NSPrintInfo::sharedPrintInfo().copy();
-        info.setPaperSize(NSSize::new(size.0, size.1));
-        info.setOrientation(if landscape {
-            NSPaperOrientation::Landscape
-        } else {
-            NSPaperOrientation::Portrait
-        });
         info.setTopMargin(36.0);
         info.setBottomMargin(36.0);
         info.setLeftMargin(36.0);
@@ -204,23 +204,31 @@ mod mac {
         info.setHorizontallyCentered(false);
         info.setVerticallyCentered(false);
 
-        let tmp_text = tmp.to_str().ok_or_else(|| "non-UTF-8 path".to_string())?;
-        let url = NSURL::fileURLWithPath(&NSString::from_str(tmp_text));
-        unsafe {
-            let attributes = info.dictionary();
-            attributes.setObject_forKey(
-                NSPrintSaveJob.as_ref(),
-                ProtocolObject::from_ref(NSPrintJobDisposition),
-            );
-            attributes.setObject_forKey(
-                url.as_ref(),
-                ProtocolObject::from_ref(NSPrintJobSavingURL),
-            );
+        if let Some(job) = job {
+            info.setPaperSize(NSSize::new(job.size.0, job.size.1));
+            info.setOrientation(if job.landscape {
+                NSPaperOrientation::Landscape
+            } else {
+                NSPaperOrientation::Portrait
+            });
+            let tmp_text = job.tmp.to_str().ok_or_else(|| "non-UTF-8 path".to_string())?;
+            let url = NSURL::fileURLWithPath(&NSString::from_str(tmp_text));
+            unsafe {
+                let attributes = info.dictionary();
+                attributes.setObject_forKey(
+                    NSPrintSaveJob.as_ref(),
+                    ProtocolObject::from_ref(NSPrintJobDisposition),
+                );
+                attributes.setObject_forKey(
+                    url.as_ref(),
+                    ProtocolObject::from_ref(NSPrintJobSavingURL),
+                );
+            }
         }
 
         let operation = unsafe { webview.printOperationWithPrintInfo(&info) };
-        operation.setShowsPrintPanel(false);
-        operation.setShowsProgressPanel(false);
+        operation.setShowsPrintPanel(job.is_none());
+        operation.setShowsProgressPanel(job.is_none());
         // A zero-frame print view yields blank pages on macOS 11+.
         if let Some(view) = operation.view() {
             view.setFrame(webview.bounds());
@@ -236,11 +244,41 @@ mod mac {
             );
         }
         // ponytail: the delegate is leaked so it outlives the modal operation
-        // (AppKit does not retain it). One small object per export; upgrade to
+        // (AppKit does not retain it). One small object per run; upgrade to
         // storing it in app state if exports ever become high-frequency.
         std::mem::forget(delegate);
         Ok(())
     }
+}
+
+/// Runs the print operation on the main thread and waits off it for the
+/// delegate's didRun callback. `Ok(success)`: false means failed or cancelled.
+#[cfg(target_os = "macos")]
+async fn run_print_operation(
+    webview: tauri::Webview,
+    job: Option<mac::FileJob>,
+) -> Result<bool, String> {
+    let (started_tx, started_rx) = std::sync::mpsc::channel();
+    let (done_tx, done_rx) = std::sync::mpsc::channel();
+    webview
+        .with_webview(move |platform| {
+            let result =
+                mac::run_print(platform.inner(), platform.ns_window(), job.as_ref(), done_tx);
+            let _ = started_tx.send(result);
+        })
+        .map_err(|err| err.to_string())?;
+
+    // Never block the main thread: wait for both channels off it.
+    tauri::async_runtime::spawn_blocking(move || {
+        started_rx
+            .recv()
+            .map_err(|_| "print setup did not report back".to_string())??;
+        done_rx
+            .recv()
+            .map_err(|_| "print operation did not finish".to_string())
+    })
+    .await
+    .map_err(|err| err.to_string())?
 }
 
 /// Exports the current webview to `path` as PDF.
@@ -277,40 +315,12 @@ pub async fn export_pdf(
 
     #[cfg(target_os = "macos")]
     {
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        let tmp_for_main = tmp.clone();
-        webview
-            .with_webview(move |platform| {
-                let result = mac::run_print_to_file(
-                    platform.inner(),
-                    platform.ns_window(),
-                    &tmp_for_main,
-                    size,
-                    landscape,
-                    done_tx,
-                );
-                let _ = started_tx.send(result);
-            })
-            .map_err(|err| err.to_string())?;
-
-        // Never block the main thread: wait for both channels off it.
-        let outcome = tauri::async_runtime::spawn_blocking(move || {
-            started_rx
-                .recv()
-                .map_err(|_| "print setup did not report back".to_string())??;
-            if done_rx
-                .recv()
-                .map_err(|_| "print operation did not finish".to_string())?
-            {
-                Ok(())
-            } else {
-                Err("print operation failed".to_string())
-            }
-        })
-        .await
-        .map_err(|err| err.to_string())
-        .and_then(|outcome| outcome);
+        let job = mac::FileJob { tmp: tmp.clone(), size, landscape };
+        let outcome = match run_print_operation(webview, Some(job)).await {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("print operation failed".to_string()),
+            Err(err) => Err(err),
+        };
 
         match outcome {
             Ok(()) => finish_export(&tmp, &dest, page_numbers),
@@ -322,12 +332,13 @@ pub async fn export_pdf(
     }
 }
 
-/// Opens the system print dialog for the current webview.
+/// Opens the system print panel for the current webview and resolves once it
+/// is done. A cancelled panel is not an error.
 #[tauri::command]
-pub fn print_document(webview: tauri::Webview) -> Result<(), String> {
+pub async fn print_document(webview: tauri::Webview) -> Result<(), String> {
     #[cfg(target_os = "macos")]
     {
-        webview.print().map_err(|err| err.to_string())
+        run_print_operation(webview, None).await.map(|_| ())
     }
     #[cfg(not(target_os = "macos"))]
     {

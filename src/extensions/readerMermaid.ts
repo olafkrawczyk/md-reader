@@ -63,7 +63,7 @@ function subscribeEpoch(listener: () => void): () => void {
   };
 }
 
-function eagerDiagrams(): boolean {
+export function eagerDiagrams(): boolean {
   return eager;
 }
 
