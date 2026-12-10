@@ -42,13 +42,76 @@ fn stamp_page_numbers(src: &Path) -> Result<(), String> {
         CFAttributedString, CFDictionary, CFRetained, CFString, CFURLPathStyle, CGAffineTransform,
         CFURL,
     };
+    use objc2_core_foundation::{CFStringBuiltInEncodings, CGPoint, CGRect, CGSize};
     use objc2_core_graphics::{
-        CGColor, CGContext, CGPDFBox, CGPDFContextClose, CGPDFContextCreateWithURL, CGPDFDocument,
-        CGPDFPage,
+        CGColor, CGContext, CGPDFArray, CGPDFArrayRef, CGPDFBox, CGPDFContextClose,
+        CGPDFContextCreateWithURL, CGPDFContextSetURLForRect, CGPDFDictionary, CGPDFDictionaryRef,
+        CGPDFDocument, CGPDFPage, CGPDFString, CGPDFStringRef, CGRectApplyAffineTransform,
     };
+    use std::ffi::{c_char, CStr};
+    use std::ptr::NonNull;
     use objc2_core_text::{
         kCTFontAttributeName, kCTForegroundColorAttributeName, CTFont, CTFontUIFontType, CTLine,
     };
+
+    fn key(name: &CStr) -> NonNull<c_char> {
+        NonNull::from(name).cast()
+    }
+
+    /// `(url, rect)` for every `/Link` annotation on `page` with a `/URI` action.
+    // ponytail: GoTo / named-destination links are skipped, so in-document
+    // anchor links are lost when page numbers are on. Upgrade: resolve the
+    // destination page and use CGPDFContextAddDestinationAtPoint /
+    // CGPDFContextSetDestinationForRect.
+    fn uri_links(page: &CGPDFPage) -> Vec<(CFRetained<CFURL>, CGRect)> {
+        let mut links = Vec::new();
+        let page_dict = CGPDFPage::dictionary(Some(page));
+        let mut annots: CGPDFArrayRef = std::ptr::null_mut();
+        // SAFETY: every out-pointer is a live local; CG returns borrowed
+        // objects owned by the document, which outlives this call.
+        unsafe {
+            if !CGPDFDictionary::array(page_dict, key(c"Annots"), &mut annots) {
+                return links;
+            }
+            for i in 0..CGPDFArray::count(annots) {
+                let mut annot: CGPDFDictionaryRef = std::ptr::null_mut();
+                let mut subtype: *const c_char = std::ptr::null();
+                let mut action: CGPDFDictionaryRef = std::ptr::null_mut();
+                let mut kind: *const c_char = std::ptr::null();
+                let mut uri: CGPDFStringRef = std::ptr::null_mut();
+                let mut rect: CGPDFArrayRef = std::ptr::null_mut();
+                if !(CGPDFArray::dictionary(annots, i, &mut annot)
+                    && CGPDFDictionary::name(annot, key(c"Subtype"), &mut subtype)
+                    && CStr::from_ptr(subtype) == c"Link"
+                    && CGPDFDictionary::dictionary(annot, key(c"A"), &mut action)
+                    && CGPDFDictionary::name(action, key(c"S"), &mut kind)
+                    && CStr::from_ptr(kind) == c"URI"
+                    && CGPDFDictionary::string(action, key(c"URI"), &mut uri)
+                    && CGPDFDictionary::array(annot, key(c"Rect"), &mut rect)
+                    && CGPDFArray::count(rect) == 4)
+                {
+                    continue;
+                }
+                let mut v = [0.0; 4];
+                if !(0..4).all(|j| CGPDFArray::number(rect, j, &mut v[j])) {
+                    continue;
+                }
+                let Some(url) = CFURL::with_bytes(
+                    None,
+                    CGPDFString::byte_ptr(uri),
+                    CGPDFString::length(uri) as isize,
+                    CFStringBuiltInEncodings::EncodingUTF8.0,
+                    None,
+                ) else {
+                    continue;
+                };
+                let origin = CGPoint::new(v[0].min(v[2]), v[1].min(v[3]));
+                let size = CGSize::new((v[2] - v[0]).abs(), (v[3] - v[1]).abs());
+                links.push((url, CGRect::new(origin, size)));
+            }
+        }
+        links
+    }
 
     fn cf_url(path: &Path) -> Result<CFRetained<CFURL>, String> {
         let text = path.to_str().ok_or_else(|| "non-UTF-8 path".to_string())?;
@@ -82,9 +145,30 @@ fn stamp_page_numbers(src: &Path) -> Result<(), String> {
         for number in 1..=pages {
             let page = CGPDFDocument::page(Some(&doc), number)
                 .ok_or_else(|| format!("missing page {number}"))?;
-            let media = CGPDFPage::box_rect(Some(&page), CGPDFBox::MediaBox);
+            // Write the page upright at its displayed size: a /Rotate page
+            // is drawn through its own rotation, so the number and links land
+            // on the visual bottom edge.
+            let source = CGPDFPage::box_rect(Some(&page), CGPDFBox::MediaBox);
+            let quarter_turn = CGPDFPage::rotation_angle(Some(&page)).rem_euclid(180) == 90;
+            let media = CGRect::new(
+                CGPoint::new(0.0, 0.0),
+                if quarter_turn {
+                    CGSize::new(source.size.height, source.size.width)
+                } else {
+                    source.size
+                },
+            );
+            let transform =
+                CGPDFPage::drawing_transform(Some(&page), CGPDFBox::MediaBox, media, 0, true);
             unsafe { CGContext::begin_page(Some(&context), &media) };
+            CGContext::save_g_state(Some(&context));
+            CGContext::concat_ctm(Some(&context), transform);
             CGContext::draw_pdf_page(Some(&context), Some(&page));
+            CGContext::restore_g_state(Some(&context));
+            for (url, rect) in uri_links(&page) {
+                let rect = CGRectApplyAffineTransform(rect, transform);
+                CGPDFContextSetURLForRect(Some(&context), &url, rect);
+            }
 
             let keys: [&CFString; 2] = [
                 unsafe { kCTFontAttributeName },
@@ -295,7 +379,11 @@ pub async fn export_pdf(
     if !dest.is_absolute() {
         return Err("path must be absolute".to_string());
     }
-    if dest.extension().and_then(|e| e.to_str()) != Some("pdf") {
+    if !dest
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"))
+    {
         return Err("path must end in .pdf".to_string());
     }
     let dir = dest
@@ -390,6 +478,86 @@ mod tests {
                     i + 1
                 );
             }
+        }
+    }
+
+    #[test]
+    fn stamp_keeps_uri_links() {
+        use objc2_foundation::{NSPoint, NSRect, NSSize};
+        use objc2_pdf_kit::{PDFAnnotation, PDFAnnotationSubtypeLink};
+
+        let dir = temp_dir("links");
+        let path = dir.join("doc.pdf");
+        let target = NSURL::URLWithString(&NSString::from_str("https://example.com/a")).unwrap();
+        let rect = NSRect::new(NSPoint::new(72.0, 600.0), NSSize::new(120.0, 20.0));
+        unsafe {
+            let doc = PDFDocument::new();
+            let page = PDFPage::new();
+            let link = PDFAnnotation::initWithBounds_forType_withProperties(
+                PDFAnnotation::alloc(),
+                rect,
+                PDFAnnotationSubtypeLink,
+                None,
+            );
+            link.setURL(Some(&target));
+            page.addAnnotation(&link);
+            doc.insertPage_atIndex(&page, 0);
+            assert!(doc.writeToURL(&ns_url(&path)));
+        }
+
+        stamp_page_numbers(&path).unwrap();
+
+        unsafe {
+            let doc = PDFDocument::initWithURL(PDFDocument::alloc(), &ns_url(&path)).unwrap();
+            let page = doc.pageAtIndex(0).unwrap();
+            let link = page
+                .annotations()
+                .iter()
+                .find(|a| a.URL().is_some_and(|u| u.absoluteString() == target.absoluteString()))
+                .expect("stamped page lost its URI link");
+            let got = link.bounds();
+            assert!(
+                (got.origin.x - 72.0).abs() < 1.0 && (got.origin.y - 600.0).abs() < 1.0,
+                "link moved to {got:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn stamp_keeps_rotated_orientation() {
+        let dir = temp_dir("rotated");
+        let path = dir.join("doc.pdf");
+        let shown = |page: &PDFPage| unsafe {
+            let b = page.boundsForBox(objc2_pdf_kit::PDFDisplayBox::MediaBox);
+            if page.rotation().rem_euclid(180) == 90 {
+                (b.size.height, b.size.width)
+            } else {
+                (b.size.width, b.size.height)
+            }
+        };
+        let before = unsafe {
+            let doc = PDFDocument::new();
+            let page = PDFPage::new();
+            page.setRotation(90);
+            doc.insertPage_atIndex(&page, 0);
+            assert!(doc.writeToURL(&ns_url(&path)));
+            shown(&page)
+        };
+        assert!(before.0 > before.1, "fixture is not landscape: {before:?}");
+
+        stamp_page_numbers(&path).unwrap();
+
+        unsafe {
+            let doc = PDFDocument::initWithURL(PDFDocument::alloc(), &ns_url(&path)).unwrap();
+            let page = doc.pageAtIndex(0).unwrap();
+            assert_eq!(shown(&page), before);
+            let text = page.string().unwrap().to_string();
+            assert!(text.contains('1'), "page text {text:?} lacks its number");
+            let at = page.characterBoundsAtIndex(text.find('1').unwrap() as isize);
+            assert!(
+                at.origin.y < 40.0 && (at.origin.x - before.0 / 2.0).abs() < 20.0,
+                "number not at the visual bottom centre: {at:?}"
+            );
         }
     }
 
