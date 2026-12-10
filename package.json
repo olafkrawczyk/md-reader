@@ -52,7 +52,8 @@
     "test:updates": "node tests/updates-and-dblclick.mjs",
     "test:cliopen": "node tests/cli-open-status.mjs",
     "test:print": "node tests/print-css.mjs",
-    "test:pdf": "node tests/pdf-export.mjs"
+    "test:pdf": "node tests/pdf-export.mjs",
+    "test:perf": "node tests/large-workspace-perf.mjs"
   },
   "dependencies": {
     "@codemirror/autocomplete": "^6.20.3",

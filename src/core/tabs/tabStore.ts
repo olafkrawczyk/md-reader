@@ -131,17 +131,18 @@ class TabStore {
    */
   async openPreview(path: string): Promise<void> {
     const previous = this.#previewPath;
+    let mutated = false;
     if (previous !== null && previous !== path) {
       this.#previewPath = null;
-      const document = workspace.documents.find(
-        (candidate) => candidate.path === previous,
-      );
+      mutated = true;
+      const document = workspace.getDocument(previous);
       const promoted = document !== undefined && document.dirty;
       if (!promoted && this.#paths.includes(previous)) {
-        await this.#removeTab(previous);
+        // Remove the outgoing preview silently: we are about to activate
+        // `path`, so activating a neighbor tab in between would only trigger
+        // a wasted intermediate render.
+        this.#dropTabSilent(previous);
       }
-      // A promoted (or promoted-by-absence) preview stays; #notify below.
-      this.#notify();
     }
     if (this.#previewPath !== path && this.#paths.includes(path)) {
       // Re-activating an existing permanent tab never converts it.
@@ -149,7 +150,76 @@ class TabStore {
       return;
     }
     this.#previewPath = path;
-    await this.#activate(path, this.#paths.includes(path));
+    try {
+      await this.#activate(path, this.#paths.includes(path));
+    } catch (err: unknown) {
+      if (this.#previewPath === path) {
+        this.#previewPath = null;
+      }
+      if (mutated) {
+        this.#notify();
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Restores a persisted tab list in parallel without routing/rendering each
+   * inactive tab; only the active tab is routed to panes.
+   */
+  async restoreTabs(paths: readonly string[], activeIndex: number): Promise<void> {
+    if (paths.length === 0) {
+      return;
+    }
+    const router = this.#router;
+    if (router === null) {
+      return;
+    }
+    const unique: string[] = [];
+    const seen = new Set<string>();
+    for (const path of paths) {
+      if (!seen.has(path)) {
+        seen.add(path);
+        unique.push(path);
+      }
+    }
+    const results = await Promise.allSettled(
+      unique.map((path) => workspace.openDocument(path)),
+    );
+    const opened: { path: string; document: import("../workspace/document").Document }[] = [];
+    for (let i = 0; i < unique.length; i++) {
+      const result = results[i];
+      const path = unique[i];
+      if (result?.status === "fulfilled" && path !== undefined) {
+        opened.push({ path, document: result.value });
+      }
+    }
+    if (opened.length === 0) {
+      return;
+    }
+    const nextPaths = [...this.#paths];
+    for (const { path, document } of opened) {
+      if (!nextPaths.includes(path)) {
+        nextPaths.push(path);
+        this.#watchDirty(document.path, document.subscribe(() => {
+          this.#setDirty(path, document.dirty);
+          if (document.dirty && this.#previewPath === path) {
+            this.#previewPath = null;
+          }
+        }));
+      }
+    }
+    this.#paths = nextPaths;
+    const requestedActive = paths[activeIndex];
+    const targetActive =
+      requestedActive !== undefined && this.#paths.includes(requestedActive)
+        ? requestedActive
+        : opened[opened.length - 1]?.path;
+    if (targetActive !== undefined) {
+      await this.#activate(targetActive, true);
+    } else {
+      this.#notify();
+    }
   }
 
   async #activate(path: string, alreadyOpen: boolean): Promise<void> {
@@ -182,7 +252,7 @@ class TabStore {
     if (!this.#paths.includes(path)) {
       return;
     }
-    const document = workspace.documents.find((candidate) => candidate.path === path);
+    const document = workspace.getDocument(path);
     const externallyDeleted =
       document !== undefined && workspace.deletedPaths.includes(path);
     if (
@@ -233,9 +303,7 @@ class TabStore {
     if (unsubscribe !== undefined) {
       unsubscribe();
       this.#documentUnsubscribers.delete(from);
-      const document = workspace.documents.find(
-        (candidate) => candidate.path === to,
-      );
+      const document = workspace.getDocument(to);
       if (document !== undefined) {
         this.#watchDirty(
           to,
@@ -250,6 +318,21 @@ class TabStore {
     }
   }
 
+  #dropTabSilent(path: string): void {
+    if (this.#previewPath === path) {
+      this.#previewPath = null;
+    }
+    this.#unwatchDirty(path);
+    const document = workspace.getDocument(path);
+    if (document !== undefined) {
+      autosave.forget(document);
+    }
+    this.#paths = this.#paths.filter((candidate) => candidate !== path);
+    if (this.#activePath === path) {
+      this.#activePath = null;
+    }
+  }
+
   async #removeTab(path: string): Promise<void> {
     const index = this.#paths.indexOf(path);
     const remaining = this.#paths.filter((candidate) => candidate !== path);
@@ -258,9 +341,7 @@ class TabStore {
       this.#previewPath = null;
     }
     this.#unwatchDirty(path);
-    const document = workspace.documents.find(
-      (candidate) => candidate.path === path,
-    );
+    const document = workspace.getDocument(path);
     if (document !== undefined) {
       autosave.forget(document);
     }

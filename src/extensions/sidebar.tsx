@@ -1,5 +1,14 @@
-import { memo, useCallback, useEffect, useMemo, useReducer, useRef } from "react";
-import type { DragEvent, JSX, MouseEvent as ReactMouseEvent } from "react";
+import {
+  memo,
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+} from "react";
+import type { DragEvent, JSX, MouseEvent as ReactMouseEvent, RefObject } from "react";
 import type { ExtensionApi, ExtensionDescriptor } from "../core/extension";
 import type { FileEntry } from "../core/workspace/types";
 import { tabs } from "../core/tabs/tabStore";
@@ -14,8 +23,10 @@ import {
 import type {
   ExplorerActionsState,
   ExplorerInlineMode,
+  ExplorerInlineState,
   ExplorerMenuActionId,
   ExplorerMenuState,
+  ExplorerRenameState,
 } from "../core/explorer/explorerActions";
 import {
   ChevronIcon,
@@ -97,7 +108,6 @@ function explorerReducer(
 /** Everything a row needs from the service layer plus sidebar callbacks. */
 interface RowHandlers {
   readonly available: boolean;
-  readonly actions: ExplorerActionsState;
   readonly onToggleFolder: (path: string) => void;
   readonly onOpenFile: (path: string) => void;
   readonly onOpenFilePermanent: (path: string) => void;
@@ -119,6 +129,52 @@ interface RowState {
 }
 
 const NEW_FILE_INITIAL = "Untitled.md";
+// Small trees keep the nested <ul><li> structure; once visible rows exceed
+// this threshold we switch to a fixed-height virtualized window so directories
+// with thousands of files mount only ~50 DOM rows.
+const VIRTUALIZE_THRESHOLD = 200;
+const ROW_HEIGHT_PX = 28;
+const INDENT_STEP_PX = 16;
+const OVERSCAN_ROWS = 15;
+
+type VirtualItem =
+  | {
+      readonly kind: "entry";
+      readonly key: string;
+      readonly entry: FileEntry;
+      readonly depth: number;
+    }
+  | {
+      readonly kind: "inline";
+      readonly key: string;
+      readonly inline: ExplorerInlineState;
+      readonly depth: number;
+    };
+
+function flattenVisibleTree(
+  entries: readonly FileEntry[],
+  expanded: ReadonlySet<string>,
+  inline: ExplorerInlineState | null,
+  depth: number,
+  out: VirtualItem[],
+): void {
+  for (const entry of entries) {
+    out.push({ kind: "entry", key: entry.path, entry, depth });
+    if (entry.kind === "folder") {
+      if (inline !== null && inline.parentPath === entry.path) {
+        out.push({
+          kind: "inline",
+          key: `inline:${entry.path}`,
+          inline,
+          depth: depth + 1,
+        });
+      }
+      if (expanded.has(entry.path) && entry.children !== undefined) {
+        flattenVisibleTree(entry.children, expanded, inline, depth + 1, out);
+      }
+    }
+  }
+}
 
 function extensionOf(path: string): string {
   const dot = path.lastIndexOf(".");
@@ -291,6 +347,101 @@ function dropProps(entry: FileEntry, handlers: RowHandlers): {
   };
 }
 
+interface ExplorerRowLeafProps {
+  readonly entry: FileEntry;
+  readonly isActive: boolean;
+  readonly isSelected: boolean;
+  readonly isExpanded: boolean;
+  readonly isDropTarget: boolean;
+  readonly rename: ExplorerRenameState | null;
+  readonly documentType: (path: string) => string;
+  readonly handlers: RowHandlers;
+  readonly indentPx?: number | undefined;
+}
+
+/**
+ * Memoized single row leaf: receives primitive/targeted state so clicking a
+ * file or toggling one folder only re-renders the 1–2 affected rows instead
+ * of the whole explorer.
+ */
+const ExplorerRowLeaf = memo(function ExplorerRowLeaf({
+  entry,
+  isActive,
+  isSelected,
+  isExpanded,
+  isDropTarget,
+  rename,
+  documentType,
+  handlers,
+  indentPx,
+}: ExplorerRowLeafProps): JSX.Element {
+  if (rename !== null) {
+    return (
+      <InlineInput
+        initial={rename.initialName}
+        placeholder={entry.name}
+        label="New name"
+        error={rename.error}
+        onConfirm={handlers.onConfirmRename}
+        onCancel={handlers.onCancelRename}
+      />
+    );
+  }
+
+  const menuProps = {
+    onContextMenu: (event: ReactMouseEvent<HTMLButtonElement>) => {
+      event.preventDefault();
+      event.stopPropagation();
+      handlers.onOpenMenu(entry, event.clientX, event.clientY);
+    },
+  };
+
+  const style = indentPx !== undefined && indentPx > 0 ? { paddingLeft: indentPx + 4 } : undefined;
+
+  if (entry.kind === "folder") {
+    const drop = dropProps(entry, handlers);
+    return (
+      <button
+        type="button"
+        className="mdr-explorer-row"
+        style={style}
+        data-drop={isDropTarget}
+        data-selected={isSelected}
+        aria-expanded={isExpanded}
+        onClick={() => handlers.onToggleFolder(entry.path)}
+        {...menuProps}
+        {...drop}
+      >
+        <span className="mdr-explorer-chevron" data-expanded={isExpanded}>
+          <ChevronIcon />
+        </span>
+        <span className="mdr-explorer-icon">{iconFor(entry, documentType)}</span>
+        <span className="mdr-explorer-name">{entry.name}</span>
+      </button>
+    );
+  }
+
+  return (
+    <button
+      type="button"
+      className="mdr-explorer-row"
+      style={style}
+      data-type="file"
+      data-active={isActive}
+      data-selected={isSelected}
+      onClick={() => handlers.onOpenFile(entry.path)}
+      onDoubleClick={() => handlers.onOpenFilePermanent(entry.path)}
+      {...menuProps}
+    >
+      <span className="mdr-explorer-chevron" data-hidden="true">
+        <ChevronIcon />
+      </span>
+      <span className="mdr-explorer-icon">{iconFor(entry, documentType)}</span>
+      <span className="mdr-explorer-name">{entry.name}</span>
+    </button>
+  );
+});
+
 const ExplorerRows = memo(function ExplorerRows({
   entries,
   state,
@@ -306,105 +457,178 @@ const ExplorerRows = memo(function ExplorerRows({
   return (
     <ul>
       {entries.map((entry) => {
-        const renaming = actions.rename?.path === entry.path;
-        const creatingHere = actions.inline?.parentPath === entry.path;
-        const dropHere = state.dropTarget === entry.path;
-        const menuProps = {
-          onContextMenu: (event: ReactMouseEvent<HTMLButtonElement>) => {
-            event.preventDefault();
-            event.stopPropagation();
-            handlers.onOpenMenu(entry, event.clientX, event.clientY);
-          },
-        };
-        if (entry.kind === "folder") {
-          const expanded = state.expandedFolders.has(entry.path);
-          const drag = rowDragProps(entry, handlers);
-          const drop = dropProps(entry, handlers);
-          const createInput = creatingHere && actions.inline !== null && (
-            <InlineInput
-              initial={actions.inline.mode === "file" ? NEW_FILE_INITIAL : ""}
-              selectUpTo={actions.inline.mode === "file" ? NEW_FILE_INITIAL.indexOf(".") : undefined}
-              placeholder="nested/path"
-              label={actions.inline.mode === "file" ? "New file name" : "New folder name"}
-              error={actions.inline.error}
-              onConfirm={handlers.onConfirmInline}
-              onCancel={handlers.onCancelInline}
-            />
-          );
-          return (
-            <li key={entry.path} draggable={drag.draggable} onDragStart={drag.onDragStart}>
-              {renaming && actions.rename !== null ? (
-                <InlineInput
-                  initial={actions.rename.initialName}
-                  placeholder={entry.name}
-                  label="New name"
-                  error={actions.rename.error}
-                  onConfirm={handlers.onConfirmRename}
-                  onCancel={handlers.onCancelRename}
-                />
-              ) : (
-                <button
-                  type="button"
-                  className="mdr-explorer-row"
-                  data-drop={dropHere}
-                  data-selected={entry.path === state.selectedPath}
-                  aria-expanded={expanded}
-                  onClick={() => handlers.onToggleFolder(entry.path)}
-                  {...menuProps}
-                  {...drop}
-                >
-                  <span className="mdr-explorer-chevron" data-expanded={expanded}>
-                    <ChevronIcon />
-                  </span>
-                  <span className="mdr-explorer-icon">{iconFor(entry, documentType)}</span>
-                  <span className="mdr-explorer-name">{entry.name}</span>
-                </button>
-              )}
-              {createInput}
-              {expanded && entry.children && (
-                <ExplorerRows
-                  entries={entry.children}
-                  state={state}
-                  documentType={documentType}
-                  handlers={handlers}
-                />
-              )}
-            </li>
-          );
-        }
+        const rename = actions.rename?.path === entry.path ? actions.rename : null;
+        const creatingHere =
+          entry.kind === "folder" && actions.inline?.parentPath === entry.path
+            ? actions.inline
+            : null;
+        const expanded = entry.kind === "folder" && state.expandedFolders.has(entry.path);
         const drag = rowDragProps(entry, handlers);
         return (
           <li key={entry.path} draggable={drag.draggable} onDragStart={drag.onDragStart}>
-            {renaming && actions.rename !== null ? (
+            <ExplorerRowLeaf
+              entry={entry}
+              isActive={entry.kind === "file" && entry.path === state.activePath}
+              isSelected={entry.path === state.selectedPath}
+              isExpanded={expanded}
+              isDropTarget={entry.kind === "folder" && state.dropTarget === entry.path}
+              rename={rename}
+              documentType={documentType}
+              handlers={handlers}
+            />
+            {creatingHere !== null && (
               <InlineInput
-                initial={actions.rename.initialName}
-                placeholder={entry.name}
-                label="New name"
-                error={actions.rename.error}
-                onConfirm={handlers.onConfirmRename}
-                onCancel={handlers.onCancelRename}
+                initial={creatingHere.mode === "file" ? NEW_FILE_INITIAL : ""}
+                selectUpTo={
+                  creatingHere.mode === "file" ? NEW_FILE_INITIAL.indexOf(".") : undefined
+                }
+                placeholder="nested/path"
+                label={creatingHere.mode === "file" ? "New file name" : "New folder name"}
+                error={creatingHere.error}
+                onConfirm={handlers.onConfirmInline}
+                onCancel={handlers.onCancelInline}
               />
-            ) : (
-              <button
-                type="button"
-                className="mdr-explorer-row"
-                data-type="file"
-                data-active={entry.path === state.activePath}
-                data-selected={entry.path === state.selectedPath}
-                onClick={() => handlers.onOpenFile(entry.path)}
-                onDoubleClick={() => handlers.onOpenFilePermanent(entry.path)}
-                {...menuProps}
-              >
-                <span className="mdr-explorer-chevron" data-hidden="true">
-                  <ChevronIcon />
-                </span>
-                <span className="mdr-explorer-icon">{iconFor(entry, documentType)}</span>
-                <span className="mdr-explorer-name">{entry.name}</span>
-              </button>
+            )}
+            {expanded && entry.children && (
+              <ExplorerRows
+                entries={entry.children}
+                state={state}
+                documentType={documentType}
+                handlers={handlers}
+              />
             )}
           </li>
         );
       })}
+    </ul>
+  );
+});
+
+const VirtualizedExplorerRows = memo(function VirtualizedExplorerRows({
+  items,
+  scrollRef,
+  state,
+  documentType,
+  handlers,
+}: {
+  readonly items: readonly VirtualItem[];
+  readonly scrollRef: RefObject<HTMLDivElement | null>;
+  readonly state: RowState;
+  readonly documentType: (path: string) => string;
+  readonly handlers: RowHandlers;
+}): JSX.Element {
+  const [viewport, setViewport] = useState<{ scrollTop: number; height: number }>({
+    scrollTop: 0,
+    height: 800,
+  });
+
+  useEffect(() => {
+    const scroller = scrollRef.current;
+    if (scroller === null) {
+      return;
+    }
+    let raf = 0;
+    const sync = (): void => {
+      raf = 0;
+      const nextTop = scroller.scrollTop;
+      const nextHeight = scroller.clientHeight || 800;
+      setViewport((prev) =>
+        prev.scrollTop === nextTop && prev.height === nextHeight
+          ? prev
+          : { scrollTop: nextTop, height: nextHeight },
+      );
+    };
+    const scheduleSync = (): void => {
+      if (raf === 0) {
+        raf = requestAnimationFrame(sync);
+      }
+    };
+    scroller.addEventListener("scroll", scheduleSync, { passive: true });
+    const ro = new ResizeObserver(scheduleSync);
+    ro.observe(scroller);
+    scheduleSync();
+    return () => {
+      scroller.removeEventListener("scroll", scheduleSync);
+      ro.disconnect();
+      if (raf !== 0) {
+        cancelAnimationFrame(raf);
+      }
+    };
+  }, [scrollRef]);
+
+  const totalHeight = items.length * ROW_HEIGHT_PX;
+  const startIndex = Math.max(0, Math.floor(viewport.scrollTop / ROW_HEIGHT_PX) - OVERSCAN_ROWS);
+  const visibleCount = Math.ceil(viewport.height / ROW_HEIGHT_PX) + OVERSCAN_ROWS * 2;
+  const endIndex = Math.min(items.length, startIndex + visibleCount);
+  const { actions } = state;
+
+  const rendered: JSX.Element[] = [];
+  for (let i = startIndex; i < endIndex; i++) {
+    const item = items[i];
+    if (item === undefined) {
+      continue;
+    }
+    const top = i * ROW_HEIGHT_PX;
+    if (item.kind === "inline") {
+      rendered.push(
+        <li
+          key={item.key}
+          style={{
+            position: "absolute",
+            top,
+            left: 0,
+            right: 0,
+            paddingLeft: item.depth * INDENT_STEP_PX,
+          }}
+        >
+          <InlineInput
+            initial={item.inline.mode === "file" ? NEW_FILE_INITIAL : ""}
+            selectUpTo={item.inline.mode === "file" ? NEW_FILE_INITIAL.indexOf(".") : undefined}
+            placeholder="nested/path"
+            label={item.inline.mode === "file" ? "New file name" : "New folder name"}
+            error={item.inline.error}
+            onConfirm={handlers.onConfirmInline}
+            onCancel={handlers.onCancelInline}
+          />
+        </li>,
+      );
+      continue;
+    }
+    const { entry, depth } = item;
+    const rename = actions.rename?.path === entry.path ? actions.rename : null;
+    const expanded = entry.kind === "folder" && state.expandedFolders.has(entry.path);
+    const drag = rowDragProps(entry, handlers);
+    rendered.push(
+      <li
+        key={item.key}
+        draggable={drag.draggable}
+        onDragStart={drag.onDragStart}
+        style={{
+          position: "absolute",
+          top,
+          left: 0,
+          right: 0,
+          height: ROW_HEIGHT_PX,
+        }}
+      >
+        <ExplorerRowLeaf
+          entry={entry}
+          isActive={entry.kind === "file" && entry.path === state.activePath}
+          isSelected={entry.path === state.selectedPath}
+          isExpanded={expanded}
+          isDropTarget={entry.kind === "folder" && state.dropTarget === entry.path}
+          rename={rename}
+          documentType={documentType}
+          handlers={handlers}
+          indentPx={depth * INDENT_STEP_PX}
+        />
+      </li>,
+    );
+  }
+
+  return (
+    <ul style={{ position: "relative", height: totalHeight }}>
+      {rendered}
     </ul>
   );
 });
@@ -641,6 +865,7 @@ function SidebarPane(api: ExtensionApi) {
     );
 
     const filterRef = useRef<HTMLInputElement | null>(null);
+    const treeScrollRef = useRef<HTMLDivElement | null>(null);
 
     const handleClearQuery = useCallback(() => {
       dispatch({ type: "queryChanged", query: "" });
@@ -650,7 +875,6 @@ function SidebarPane(api: ExtensionApi) {
     const handlers = useMemo<RowHandlers>(
       () => ({
         available: actions !== null,
-        actions: actionState,
         onToggleFolder: handleToggleFolder,
         onOpenFile: handleOpenFile,
         onOpenFilePermanent: handleOpenFilePermanent,
@@ -664,7 +888,6 @@ function SidebarPane(api: ExtensionApi) {
       }),
       [
         actions,
-        actionState,
         handleToggleFolder,
         handleOpenFile,
         handleOpenFilePermanent,
@@ -682,20 +905,28 @@ function SidebarPane(api: ExtensionApi) {
       () => filterDisplayable(tree, api),
       [tree],
     );
+    const deferredQuery = useDeferredValue(explorer.query);
     const filtering =
-      search !== null && search.capabilities.fileNameFilter && explorer.query.trim() !== "";
+      search !== null && search.capabilities.fileNameFilter && deferredQuery.trim() !== "";
     const visibleTree = useMemo(
       () =>
         filtering && search !== null
-          ? search.filterFileNames(displayableTree, explorer.query)
+          ? search.filterFileNames(displayableTree, deferredQuery)
           : displayableTree,
-      [filtering, search, displayableTree, explorer.query],
+      [filtering, search, displayableTree, deferredQuery],
     );
     // While a filename query is active, every shown folder contains matches
     // and must be expanded — derived, not stored.
-    const expanded = filtering
-      ? collectFolderPaths(visibleTree, new Set())
-      : explorer.expandedFolders;
+    const expanded = useMemo(
+      () => (filtering ? collectFolderPaths(visibleTree, new Set()) : explorer.expandedFolders),
+      [filtering, visibleTree, explorer.expandedFolders],
+    );
+    const flatItems = useMemo<readonly VirtualItem[]>(() => {
+      const items: VirtualItem[] = [];
+      flattenVisibleTree(visibleTree, expanded, actionState.inline, 0, items);
+      return items;
+    }, [visibleTree, expanded, actionState.inline]);
+    const virtualized = flatItems.length > VIRTUALIZE_THRESHOLD;
     const rowState = useMemo(
       () => ({
         activePath,
@@ -755,7 +986,7 @@ function SidebarPane(api: ExtensionApi) {
         }}
         {...rootDropProps}
       >
-        <div className="mdr-explorer-tree">
+        <div className="mdr-explorer-tree" ref={treeScrollRef}>
           {rootInline && actionState.inline !== null && (
             <InlineInput
               initial={actionState.inline.mode === "file" ? NEW_FILE_INITIAL : ""}
@@ -767,12 +998,22 @@ function SidebarPane(api: ExtensionApi) {
               onCancel={handleCancelInline}
             />
           )}
-          <ExplorerRows
-            entries={visibleTree}
-            state={rowState}
-            documentType={documentType}
-            handlers={handlers}
-          />
+          {virtualized ? (
+            <VirtualizedExplorerRows
+              items={flatItems}
+              scrollRef={treeScrollRef}
+              state={rowState}
+              documentType={documentType}
+              handlers={handlers}
+            />
+          ) : (
+            <ExplorerRows
+              entries={visibleTree}
+              state={rowState}
+              documentType={documentType}
+              handlers={handlers}
+            />
+          )}
         </div>
         <div className="mdr-explorer-actionbar">
           <QuietButton

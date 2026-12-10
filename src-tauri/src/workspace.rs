@@ -47,6 +47,23 @@ pub struct WorkspaceSearchMatch {
     pub match_end: usize,
 }
 
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedLink {
+    pub target: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alias: Option<String>,
+    pub line: usize,
+    pub snippet: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ScannedFileLinks {
+    pub path: String,
+    pub links: Vec<ScannedLink>,
+}
+
 struct ActiveWorkspace {
     root: PathBuf,
     _watcher: notify::RecommendedWatcher,
@@ -65,16 +82,18 @@ pub const DEFAULT_IGNORED_DIRS: &[&str] = &[
 
 pub struct WorkspaceState {
     active: Mutex<Option<ActiveWorkspace>>,
-    ignored_dirs: Arc<Mutex<Vec<String>>>,
+    ignored_dirs: Arc<Mutex<Arc<HashSet<String>>>>,
 }
 
 impl WorkspaceState {
     pub fn new() -> Self {
+        let initial: HashSet<String> = DEFAULT_IGNORED_DIRS
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
         WorkspaceState {
             active: Mutex::new(None),
-            ignored_dirs: Arc::new(Mutex::new(
-                DEFAULT_IGNORED_DIRS.iter().map(|name| name.to_string()).collect(),
-            )),
+            ignored_dirs: Arc::new(Mutex::new(Arc::new(initial))),
         }
     }
 
@@ -87,32 +106,28 @@ impl WorkspaceState {
             .ok_or_else(|| "no active workspace".to_string())
     }
 
-    /// Shared handle so the watcher closure filters with the live list.
-    fn ignored_dirs(&self) -> Arc<Mutex<Vec<String>>> {
+    /// Shared handle so the watcher closure filters with the live list
+    /// without cloning every string on every filesystem event.
+    fn ignored_dirs(&self) -> Arc<Mutex<Arc<HashSet<String>>>> {
         self.ignored_dirs.clone()
     }
 
-    fn ignored_set(&self) -> HashSet<String> {
+    fn ignored_set(&self) -> Arc<HashSet<String>> {
         self.ignored_dirs
             .lock()
-            .map(|list| list.iter().cloned().collect())
+            .map(|set| Arc::clone(&set))
             .unwrap_or_default()
     }
 
     fn set_ignored_dirs(&self, directories: Vec<String>) -> Result<(), String> {
-        let mut list = self.ignored_dirs.lock().map_err(|err| err.to_string())?;
-        *list = directories;
+        let mut guard = self.ignored_dirs.lock().map_err(|err| err.to_string())?;
+        *guard = Arc::new(directories.into_iter().collect());
         Ok(())
     }
 
     fn ensure_inside(&self, canonical: &Path) -> Result<(), String> {
         let root = self.root()?;
-        let root_canonical = root.canonicalize().map_err(|err| err.to_string())?;
-        if canonical.starts_with(&root_canonical) {
-            Ok(())
-        } else {
-            Err(format!("path outside workspace: {}", canonical.display()))
-        }
+        ensure_path_inside(&root, canonical)
     }
 
     /// Resolves a workspace-relative or absolute path against the workspace.
@@ -141,6 +156,16 @@ impl WorkspaceState {
     }
 }
 
+/// Validates that `canonical` sits inside `root` (which is already canonicalized
+/// when activated), avoiding a redundant `canonicalize()` syscall per I/O call.
+fn ensure_path_inside(root: &Path, canonical: &Path) -> Result<(), String> {
+    if canonical.starts_with(root) {
+        Ok(())
+    } else {
+        Err(format!("path outside workspace: {}", canonical.display()))
+    }
+}
+
 /// Coalesces raw watcher events so a burst of writes produces one UI update.
 const DEBOUNCE: Duration = Duration::from_millis(250);
 
@@ -156,7 +181,7 @@ fn is_content_only(kind: &EventKind) -> bool {
 
 fn start_watcher(
     root: PathBuf,
-    ignored_dirs: Arc<Mutex<Vec<String>>>,
+    ignored_dirs: Arc<Mutex<Arc<HashSet<String>>>>,
     app: AppHandle,
 ) -> Result<notify::RecommendedWatcher, String> {
     let (tx, rx) = mpsc::channel();
@@ -164,17 +189,20 @@ fn start_watcher(
     let mut watcher = notify::recommended_watcher(
         move |res: Result<notify::Event, notify::Error>| {
             if let Ok(event) = res {
-                let ignored: HashSet<String> = ignored_dirs
+                let ignored = ignored_dirs
                     .lock()
-                    .map(|list| list.iter().cloned().collect())
+                    .map(|set| Arc::clone(&set))
                     .unwrap_or_default();
+                let is_content = is_content_only(&event.kind);
                 let classified: Vec<(String, bool)> = event
                     .paths
                     .iter()
                     .filter(|path| !is_ignored_path(path, &watcher_root, &ignored))
-                    .map(|path| (path.display().to_string(), is_content_only(&event.kind)))
+                    .map(|path| (path.display().to_string(), is_content))
                     .collect();
-                let _ = tx.send(classified);
+                if !classified.is_empty() {
+                    let _ = tx.send(classified);
+                }
             }
         },
     )
@@ -191,6 +219,9 @@ fn start_watcher(
             };
             while let Ok(more) = rx.recv_timeout(DEBOUNCE) {
                 batch.extend(more);
+            }
+            if batch.is_empty() {
+                continue;
             }
             let payload = merge_batch(batch);
             let _ = app.emit("workspace-fs-changed", payload);
@@ -227,39 +258,47 @@ fn merge_batch(batch: Vec<(String, bool)>) -> FsEventPayload {
 fn is_ignored_path(path: &Path, root: &Path, ignored: &HashSet<String>) -> bool {
     path.strip_prefix(root)
         .map(|relative| {
-            relative
-                .components()
-                .filter_map(|component| match component {
-                    Component::Normal(name) => Some(name.to_string_lossy().to_string()),
-                    _ => None,
-                })
-                .any(|name| ignored.contains(&name))
+            relative.components().any(|component| match component {
+                Component::Normal(name) => match name.to_str() {
+                    Some(s) => ignored.contains(s),
+                    None => ignored.contains(name.to_string_lossy().as_ref()),
+                },
+                _ => false,
+            })
         })
         .unwrap_or(false)
 }
 
 #[tauri::command]
-pub fn activate_workspace(
+pub async fn activate_workspace(
     app: AppHandle,
     state: State<'_, WorkspaceState>,
     root: String,
 ) -> Result<(), String> {
-    let canonical = Path::new(&root)
-        .canonicalize()
-        .map_err(|err| format!("cannot open folder {root}: {err}"))?;
-    if !canonical.is_dir() {
-        return Err(format!("not a folder: {root}"));
+    let ignored_dirs = state.ignored_dirs();
+    let app_for_watcher = app.clone();
+    let (canonical, watcher) = tauri::async_runtime::spawn_blocking(move || {
+        let canonical = Path::new(&root)
+            .canonicalize()
+            .map_err(|err| format!("cannot open folder {root}: {err}"))?;
+        if !canonical.is_dir() {
+            return Err(format!("not a folder: {root}"));
+        }
+        let watcher = start_watcher(canonical.clone(), ignored_dirs, app_for_watcher)?;
+        crate::recents::record(&canonical.to_string_lossy());
+        Ok::<_, String>((canonical, watcher))
+    })
+    .await
+    .map_err(|err| format!("activate workspace task failed: {err}"))??;
+
+    {
+        let mut active = state.active.lock().map_err(|err| err.to_string())?;
+        // Dropping the previous watcher stops its thread via the closed channel.
+        *active = Some(ActiveWorkspace {
+            root: canonical.clone(),
+            _watcher: watcher,
+        });
     }
-
-    let watcher = start_watcher(canonical.clone(), state.ignored_dirs(), app.clone())?;
-
-    let mut active = state.active.lock().map_err(|err| err.to_string())?;
-    // Dropping the previous watcher stops its thread via the closed channel.
-    *active = Some(ActiveWorkspace {
-        root: canonical.clone(),
-        _watcher: watcher,
-    });
-    crate::recents::record(&canonical.to_string_lossy());
     crate::menu::refresh_recents(&app);
 
     // Grant asset protocol access to workspace directory for image rendering.
@@ -307,17 +346,19 @@ fn read_dir_sorted(dir: &Path, ignored: &HashSet<String>) -> Result<Vec<FileEntr
 }
 
 fn build_entry(item: &fs::DirEntry, ignored: &HashSet<String>) -> Option<FileEntry> {
-    let path = item.path();
-    let name = item.file_name().to_string_lossy().to_string();
-    // Symlinks are treated as files: never follow them out of the workspace.
-    let is_dir = fs::symlink_metadata(&path)
-        .map(|meta| meta.is_dir())
-        .unwrap_or(false);
-    // Ignored directories are pruned entirely: absent from the tree, so
-    // their contents are never read.
-    if is_dir && ignored.contains(&name) {
+    // DirEntry::file_type() reads d_type from readdir without an extra lstat()
+    // syscall on macOS/Linux and does not follow symlinks (symlinks report
+    // is_dir() == false, matching symlink_metadata semantics).
+    let is_dir = item.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
+    let file_name = item.file_name();
+    let name_cow = file_name.to_string_lossy();
+    // Ignored directories are pruned entirely before allocating a path or
+    // reading their children.
+    if is_dir && ignored.contains(name_cow.as_ref()) {
         return None;
     }
+    let path = item.path();
+    let name = name_cow.into_owned();
     let kind = if is_dir { EntryKind::Folder } else { EntryKind::File };
     let children = if is_dir {
         read_dir_sorted(&path, ignored).ok()
@@ -330,6 +371,128 @@ fn build_entry(item: &fs::DirEntry, ignored: &HashSet<String>) -> Option<FileEnt
         kind,
         children,
     })
+}
+
+/// Scans markdown files in parallel for `[[target|alias]]` wikilinks.
+/// When `paths` is omitted, walks the entire active workspace (respecting
+/// ignored directories); otherwise scans only the requested paths.
+/// Only files containing at least one link are returned.
+#[tauri::command]
+pub async fn scan_workspace_links(
+    state: State<'_, WorkspaceState>,
+    paths: Option<Vec<String>>,
+) -> Result<Vec<ScannedFileLinks>, String> {
+    let root = state.root()?;
+    let ignored = state.ignored_set();
+    tauri::async_runtime::spawn_blocking(move || {
+        scan_links_in_workspace(&root, &ignored, paths)
+    })
+    .await
+    .map_err(|err| format!("scan links task failed: {err}"))?
+}
+
+fn scan_links_in_workspace(
+    root: &Path,
+    ignored: &HashSet<String>,
+    paths: Option<Vec<String>>,
+) -> Result<Vec<ScannedFileLinks>, String> {
+    let files: Vec<PathBuf> = match paths {
+        Some(explicit) => explicit
+            .into_iter()
+            .filter_map(|p| {
+                let canonical = Path::new(&p).canonicalize().ok()?;
+                ensure_path_inside(root, &canonical).ok()?;
+                Some(canonical)
+            })
+            .collect(),
+        None => collect_markdown_files_parallel(root, ignored, false),
+    };
+
+    let results: Vec<ScannedFileLinks> = files
+        .par_iter()
+        .filter_map(|file_path| {
+            let bytes = fs::read(file_path).ok()?;
+            // Fast byte-level pre-check skips UTF-8 validation and line scanning
+            // for files without any wikilink opening delimiter.
+            if !bytes.windows(2).any(|w| w == b"[[") {
+                return None;
+            }
+            let content = String::from_utf8(bytes).ok()?;
+            let links = parse_wikilinks(&content);
+            if links.is_empty() {
+                None
+            } else {
+                Some(ScannedFileLinks {
+                    path: file_path.display().to_string(),
+                    links,
+                })
+            }
+        })
+        .collect();
+
+    Ok(results)
+}
+
+/// Parses `[[target]]` and `[[target|alias]]` wikilinks per line, matching the
+/// exact semantics of JS `/\[\[([^\]|\n]+?)(?:\|([^\]|\n]+?))?\]\]/g`.
+fn parse_wikilinks(text: &str) -> Vec<ScannedLink> {
+    if !text.contains("[[") {
+        return Vec::new();
+    }
+    let mut links = Vec::new();
+    for (idx, line) in text.split('\n').enumerate() {
+        if !line.contains("[[") {
+            continue;
+        }
+        let mut pos = 0;
+        let bytes = line.as_bytes();
+        let len = bytes.len();
+        while pos + 4 <= len {
+            let Some(rel_open) = line[pos..].find("[[") else {
+                break;
+            };
+            let open = pos + rel_open;
+            let content_start = open + 2;
+            let Some(rel_close) = line[content_start..].find(']') else {
+                break;
+            };
+            let close = content_start + rel_close;
+            if close + 1 >= len || bytes[close + 1] != b']' {
+                pos = open + 2;
+                continue;
+            }
+            let inner = &line[content_start..close];
+            let parsed = if let Some(pipe) = inner.find('|') {
+                let left = &inner[..pipe];
+                let right = &inner[pipe + 1..];
+                if left.is_empty() || right.is_empty() || right.contains('|') {
+                    None
+                } else {
+                    Some((left.trim(), Some(right.trim())))
+                }
+            } else if inner.is_empty() {
+                None
+            } else {
+                Some((inner.trim(), None))
+            };
+
+            let Some((target, alias)) = parsed else {
+                pos = open + 2;
+                continue;
+            };
+
+            if !target.is_empty() {
+                links.push(ScannedLink {
+                    target: target.to_string(),
+                    alias: alias.map(|a| a.to_string()),
+                    line: idx + 1,
+                    snippet: line.trim().to_string(),
+                });
+            }
+            pos = close + 2;
+        }
+    }
+    links
 }
 
 #[tauri::command]
@@ -351,6 +514,37 @@ pub async fn workspace_search(
     .map_err(|err| format!("search task failed: {err}"))?
 }
 
+fn find_ascii_case_insensitive(haystack: &[u8], needle_lower: &[u8]) -> Option<usize> {
+    let nlen = needle_lower.len();
+    if nlen == 0 {
+        return Some(0);
+    }
+    if haystack.len() < nlen {
+        return None;
+    }
+    let first = needle_lower[0];
+    let limit = haystack.len() - nlen;
+    let mut i = 0;
+    while i <= limit {
+        if haystack[i].to_ascii_lowercase() == first {
+            let mut matched = true;
+            let mut j = 1;
+            while j < nlen {
+                if haystack[i + j].to_ascii_lowercase() != needle_lower[j] {
+                    matched = false;
+                    break;
+                }
+                j += 1;
+            }
+            if matched {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
 fn search_in_workspace(
     root: &Path,
     ignored: &HashSet<String>,
@@ -362,12 +556,14 @@ fn search_in_workspace(
         return Ok(Vec::new());
     }
 
-    let files = collect_markdown_files(root, root, ignored);
+    let files = collect_markdown_files_parallel(root, ignored, true);
     let needle = if case_sensitive {
         query.to_string()
     } else {
         query.to_lowercase()
     };
+    let ascii_ci = !case_sensitive && needle.is_ascii();
+    let needle_bytes = needle.as_bytes();
 
     let mut matches: Vec<WorkspaceSearchMatch> = files
         .par_iter()
@@ -383,38 +579,81 @@ fn search_in_workspace(
                 return file_matches;
             }
 
+            // Fast whole-file pre-check avoids UTF-8/line splitting on non-matching files.
+            if case_sensitive {
+                if !bytes
+                    .windows(needle_bytes.len())
+                    .any(|w| w == needle_bytes)
+                {
+                    return file_matches;
+                }
+            } else if ascii_ci
+                && find_ascii_case_insensitive(&bytes, needle_bytes).is_none()
+            {
+                return file_matches;
+            }
+
             let content = match String::from_utf8(bytes) {
                 Ok(s) => s,
                 Err(_) => return file_matches,
             };
 
+            let file_path_str = file_path.display().to_string();
             let relative_path = file_path
                 .strip_prefix(root)
                 .map(|p| p.display().to_string())
-                .unwrap_or_else(|_| file_path.display().to_string());
+                .unwrap_or_else(|_| file_path_str.clone());
 
             for (line_idx, line) in content.lines().enumerate() {
-                let haystack = if case_sensitive {
-                    line.to_string()
+                if case_sensitive {
+                    let mut start_idx = 0;
+                    while let Some(found_idx) = line[start_idx..].find(&needle) {
+                        let match_start = start_idx + found_idx;
+                        let match_end = match_start + needle.len();
+                        file_matches.push(WorkspaceSearchMatch {
+                            file_path: file_path_str.clone(),
+                            relative_path: relative_path.clone(),
+                            line_number: line_idx + 1,
+                            line_content: line.to_string(),
+                            match_start,
+                            match_end,
+                        });
+                        start_idx = match_end;
+                    }
+                } else if ascii_ci {
+                    let line_bytes = line.as_bytes();
+                    let mut start_idx = 0;
+                    while let Some(found_idx) =
+                        find_ascii_case_insensitive(&line_bytes[start_idx..], needle_bytes)
+                    {
+                        let match_start = start_idx + found_idx;
+                        let match_end = match_start + needle_bytes.len();
+                        file_matches.push(WorkspaceSearchMatch {
+                            file_path: file_path_str.clone(),
+                            relative_path: relative_path.clone(),
+                            line_number: line_idx + 1,
+                            line_content: line.to_string(),
+                            match_start,
+                            match_end,
+                        });
+                        start_idx = match_end;
+                    }
                 } else {
-                    line.to_lowercase()
-                };
-
-                let mut start_idx = 0;
-                while let Some(found_idx) = haystack[start_idx..].find(&needle) {
-                    let match_start = start_idx + found_idx;
-                    let match_end = match_start + needle.len();
-
-                    file_matches.push(WorkspaceSearchMatch {
-                        file_path: file_path.display().to_string(),
-                        relative_path: relative_path.clone(),
-                        line_number: line_idx + 1,
-                        line_content: line.to_string(),
-                        match_start,
-                        match_end,
-                    });
-
-                    start_idx = match_end;
+                    let haystack = line.to_lowercase();
+                    let mut start_idx = 0;
+                    while let Some(found_idx) = haystack[start_idx..].find(&needle) {
+                        let match_start = start_idx + found_idx;
+                        let match_end = match_start + needle.len();
+                        file_matches.push(WorkspaceSearchMatch {
+                            file_path: file_path_str.clone(),
+                            relative_path: relative_path.clone(),
+                            line_number: line_idx + 1,
+                            line_content: line.to_string(),
+                            match_start,
+                            match_end,
+                        });
+                        start_idx = match_end;
+                    }
                 }
             }
             file_matches
@@ -435,39 +674,44 @@ fn search_in_workspace(
     Ok(matches)
 }
 
-fn collect_markdown_files(dir: &Path, root: &Path, ignored: &HashSet<String>) -> Vec<PathBuf> {
-    let mut files = Vec::new();
+fn is_markdown_name(name: &str) -> bool {
+    match name.rsplit_once('.') {
+        Some((_, ext)) => ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"),
+        None => false,
+    }
+}
+
+fn collect_markdown_files_parallel(
+    dir: &Path,
+    ignored: &HashSet<String>,
+    skip_hidden: bool,
+) -> Vec<PathBuf> {
     let read = match fs::read_dir(dir) {
         Ok(r) => r,
-        Err(_) => return files,
+        Err(_) => return Vec::new(),
     };
-    for entry in read.flatten() {
-        let path = entry.path();
-        let name = entry.file_name().to_string_lossy().to_string();
+    let raw: Vec<fs::DirEntry> = read.flatten().collect();
+    raw.par_iter()
+        .flat_map(|entry| {
+            let file_name = entry.file_name();
+            let name = file_name.to_string_lossy();
+            let is_dir = entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false);
 
-        if name.starts_with('.') || ignored.contains(&name) {
-            continue;
-        }
-
-        let is_dir = fs::symlink_metadata(&path)
-            .map(|m| m.is_dir())
-            .unwrap_or(false);
-
-        if is_dir {
-            files.extend(collect_markdown_files(&path, root, ignored));
-        } else {
-            let is_md = path
-                .extension()
-                .and_then(|ext| ext.to_str())
-                .map(|ext| ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown"))
-                .unwrap_or(false);
-
-            if is_md {
-                files.push(path);
+            if skip_hidden && name.starts_with('.') {
+                return Vec::new();
             }
-        }
-    }
-    files
+            if is_dir {
+                if ignored.contains(name.as_ref()) {
+                    return Vec::new();
+                }
+                collect_markdown_files_parallel(&entry.path(), ignored, skip_hidden)
+            } else if is_markdown_name(name.as_ref()) {
+                vec![entry.path()]
+            } else {
+                Vec::new()
+            }
+        })
+        .collect()
 }
 
 fn is_binary_content(bytes: &[u8]) -> bool {
@@ -476,33 +720,49 @@ fn is_binary_content(bytes: &[u8]) -> bool {
 }
 
 #[tauri::command]
-pub fn read_text_file(state: State<'_, WorkspaceState>, path: String) -> Result<String, String> {
-    let canonical = Path::new(&path)
-        .canonicalize()
-        .map_err(|err| format!("cannot read {path}: {err}"))?;
-    state.ensure_inside(&canonical)?;
-    fs::read_to_string(canonical).map_err(|err| err.to_string())
+pub async fn read_text_file(
+    state: State<'_, WorkspaceState>,
+    path: String,
+) -> Result<String, String> {
+    let root = state.root()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let canonical = Path::new(&path)
+            .canonicalize()
+            .map_err(|err| format!("cannot read {path}: {err}"))?;
+        ensure_path_inside(&root, &canonical)?;
+        fs::read_to_string(canonical).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("read file task failed: {err}"))?
 }
 
 #[tauri::command]
-pub fn write_text_file(
+pub async fn write_text_file(
     state: State<'_, WorkspaceState>,
     path: String,
     contents: String,
 ) -> Result<(), String> {
-    let target = Path::new(&path);
-    // The file normally exists (we save documents we opened); for a new file,
-    // validate its parent directory instead.
-    let containment_anchor = if target.exists() {
-        target.to_path_buf()
-    } else {
-        target.parent().ok_or_else(|| format!("bad path: {path}"))?.to_path_buf()
-    };
-    let canonical_anchor = containment_anchor
-        .canonicalize()
-        .map_err(|err| format!("cannot write {path}: {err}"))?;
-    state.ensure_inside(&canonical_anchor)?;
-    fs::write(target, contents).map_err(|err| err.to_string())
+    let root = state.root()?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let target = Path::new(&path);
+        // The file normally exists (we save documents we opened); for a new file,
+        // validate its parent directory instead.
+        let containment_anchor = if target.exists() {
+            target.to_path_buf()
+        } else {
+            target
+                .parent()
+                .ok_or_else(|| format!("bad path: {path}"))?
+                .to_path_buf()
+        };
+        let canonical_anchor = containment_anchor
+            .canonicalize()
+            .map_err(|err| format!("cannot write {path}: {err}"))?;
+        ensure_path_inside(&root, &canonical_anchor)?;
+        fs::write(target, contents).map_err(|err| err.to_string())
+    })
+    .await
+    .map_err(|err| format!("write file task failed: {err}"))?
 }
 
 /// Creates a file or folder (mkdir -p semantics for missing parents).
@@ -671,14 +931,16 @@ mod tests {
 
     fn state_with_root(root: &Path) -> WorkspaceState {
         let watcher = notify::recommended_watcher(|_| {}).expect("watcher");
+        let ignored: HashSet<String> = DEFAULT_IGNORED_DIRS
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
         WorkspaceState {
             active: Mutex::new(Some(ActiveWorkspace {
                 root: root.canonicalize().expect("canonical root"),
                 _watcher: watcher,
             })),
-            ignored_dirs: Arc::new(Mutex::new(
-                DEFAULT_IGNORED_DIRS.iter().map(|name| name.to_string()).collect(),
-            )),
+            ignored_dirs: Arc::new(Mutex::new(Arc::new(ignored))),
         }
     }
 
@@ -971,6 +1233,87 @@ mod tests {
         assert_eq!(matches[0].match_start, 0);
         assert_eq!(matches[1].match_start, 11);
         assert_eq!(matches[2].match_start, 23);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parse_wikilinks_matches_js_regex_semantics() {
+        let text = [
+            "Read [[Architecture]] and [[Guides/Setup|Getting Started]].",
+            "Ignore [[]], [[a|]], [[|b]], [[a|b|c]], and [[broken]link]].",
+            "Handle [[[nested]] and [[  Spaced  |  Alias  ]].",
+            "Plain line without links.",
+        ]
+        .join("\n");
+
+        let links = parse_wikilinks(&text);
+        assert_eq!(
+            links,
+            vec![
+                ScannedLink {
+                    target: "Architecture".into(),
+                    alias: None,
+                    line: 1,
+                    snippet: "Read [[Architecture]] and [[Guides/Setup|Getting Started]].".into(),
+                },
+                ScannedLink {
+                    target: "Guides/Setup".into(),
+                    alias: Some("Getting Started".into()),
+                    line: 1,
+                    snippet: "Read [[Architecture]] and [[Guides/Setup|Getting Started]].".into(),
+                },
+                ScannedLink {
+                    target: "[nested".into(),
+                    alias: None,
+                    line: 3,
+                    snippet: "Handle [[[nested]] and [[  Spaced  |  Alias  ]].".into(),
+                },
+                ScannedLink {
+                    target: "Spaced".into(),
+                    alias: Some("Alias".into()),
+                    line: 3,
+                    snippet: "Handle [[[nested]] and [[  Spaced  |  Alias  ]].".into(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn scan_links_in_workspace_skips_ignored_and_unlinked_files() {
+        let dir = std::env::temp_dir().join("mdr-ws-test-scan-links");
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(dir.join("sub")).unwrap();
+        fs::write(dir.join("a.md"), "Links to [[sub/b]].\n").unwrap();
+        fs::write(dir.join("sub/b.md"), "Plain content without links.\n").unwrap();
+        fs::write(dir.join("node_modules/pkg/c.md"), "Ignored [[a]].\n").unwrap();
+        fs::write(dir.join("notes.txt"), "Not markdown [[a]].\n").unwrap();
+
+        let root = dir.canonicalize().unwrap();
+        let ignored: HashSet<String> = DEFAULT_IGNORED_DIRS
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+
+        let scanned = scan_links_in_workspace(&root, &ignored, None).unwrap();
+        assert_eq!(scanned.len(), 1);
+        assert_eq!(scanned[0].path, root.join("a.md").display().to_string());
+        assert_eq!(scanned[0].links.len(), 1);
+        assert_eq!(scanned[0].links[0].target, "sub/b");
+
+        // Targeted scan respects workspace containment and returns only linked files.
+        let targeted = scan_links_in_workspace(
+            &root,
+            &ignored,
+            Some(vec![
+                root.join("a.md").display().to_string(),
+                root.join("sub/b.md").display().to_string(),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(targeted.len(), 1);
+        assert_eq!(targeted[0].path, root.join("a.md").display().to_string());
 
         let _ = fs::remove_dir_all(&dir);
     }

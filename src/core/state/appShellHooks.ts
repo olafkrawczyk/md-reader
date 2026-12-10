@@ -190,17 +190,7 @@ async function restoreSession(api: ExtensionApi): Promise<void> {
     return;
   }
   await api.workspace.openFolder(state.workspaceRoot);
-  for (const path of state.tabPaths) {
-    try {
-      await tabs.open(path);
-    } catch {
-      // Missing or unreadable files skip silently.
-    }
-  }
-  const activePath = state.tabPaths[state.activeIndex];
-  if (activePath !== undefined && tabs.paths.includes(activePath)) {
-    await tabs.activate(activePath);
-  }
+  await tabs.restoreTabs(state.tabPaths, state.activeIndex);
 }
 
 /** A second `md-reader <path>` invocation forwards the path here while the

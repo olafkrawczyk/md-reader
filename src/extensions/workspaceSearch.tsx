@@ -4,11 +4,10 @@ import type { ExtensionApi, ExtensionDescriptor } from "../core/extension";
 import { workspaceSearch } from "../core/workspace/bridge";
 import type { WorkspaceSearchMatch } from "../core/workspace/bridge";
 import { tabs } from "../core/tabs/tabStore";
-import { useStoreValue } from "../core/state/storeHooks";
+import { useService, useStoreSelection } from "../core/state/storeHooks";
 import { SearchIcon } from "../core/ui/icons";
 import { QuietButton } from "../core/ui/controls";
 import { outlineNavigationKey } from "./outline";
-import { useService } from "../core/state/storeHooks";
 
 const DEBOUNCE_MS = 200;
 const MAX_RESULTS = 500;
@@ -230,7 +229,10 @@ function WorkspaceSearchPane(api: ExtensionApi) {
 function WorkspaceSearchToolbarControl(api: ExtensionApi) {
   return function WorkspaceSearchToolbarControl(): JSX.Element | null {
     const [open, setOpen] = useState(false);
-    const workspaceRoot = useStoreValue(api.workspace.treeSource);
+    const hasWorkspace = useStoreSelection(
+      api.workspace.treeSource,
+      (tree) => tree.length > 0 || api.workspace.root !== null,
+    );
     const wrapperRef = useRef<HTMLDivElement | null>(null);
     const { query, onQueryChange, matches, loading, truncated } = useWorkspaceSearch();
     const groups = useMemo(() => groupByFile(matches), [matches]);
@@ -273,7 +275,7 @@ function WorkspaceSearchToolbarControl(api: ExtensionApi) {
       };
     }, [open]);
 
-    if (workspaceRoot.length === 0 && api.workspace.root === null) {
+    if (!hasWorkspace) {
       return null;
     }
 

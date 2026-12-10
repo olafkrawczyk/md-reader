@@ -25,7 +25,9 @@ function activate(api: ExtensionApi): void {
 
   // Keyed on the document's text, not its version: an external reload
   // swaps the text without bumping the version, and the reader must
-  // re-render from the new content.
+  // re-render from the new content. Bounded LRU so browsing hundreds of
+  // files in a large workspace does not retain ASTs unboundedly.
+  const MAX_CACHED_DOCS = 32;
   const cache = new Map<
     string,
     { text: string; ast: MarkdownPayload["ast"]; headings: ReturnType<typeof extractHeadings> }
@@ -45,6 +47,8 @@ function activate(api: ExtensionApi): void {
   function getParsed(document: { path: string; text: string }) {
     const cached = cache.get(document.path);
     if (cached && cached.text === document.text) {
+      cache.delete(document.path);
+      cache.set(document.path, cached);
       return cached;
     }
     const payload: MarkdownPayload = {
@@ -54,6 +58,13 @@ function activate(api: ExtensionApi): void {
     pipeline.run(payload);
     const headings = extractHeadings(payload.ast);
     const entry = { text: document.text, ast: payload.ast, headings };
+    cache.delete(document.path);
+    if (cache.size >= MAX_CACHED_DOCS) {
+      const oldest = cache.keys().next();
+      if (!oldest.done) {
+        cache.delete(oldest.value);
+      }
+    }
     cache.set(document.path, entry);
     return entry;
   }

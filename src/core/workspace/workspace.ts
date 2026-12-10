@@ -41,6 +41,7 @@ export class Workspace {
   readonly #retargetedListeners = new Set<DocumentsRetargetedListener>();
   readonly #modifiedListeners = new Set<PathsModifiedListener>();
   readonly #documents = new Map<string, Document>();
+  readonly #pendingOpens = new Map<string, Promise<Document>>();
   readonly #deletedPaths = new Set<string>();
   #root: string | null = null;
   #tree: readonly FileEntry[] = [];
@@ -62,6 +63,11 @@ export class Workspace {
 
   get documents(): readonly Document[] {
     return [...this.#documents.values()];
+  }
+
+  /** O(1) lookup for an already-open document without allocating an array. */
+  getDocument(path: string): Document | undefined {
+    return this.#documents.get(path);
   }
 
   get deletedPaths(): readonly string[] {
@@ -97,14 +103,26 @@ export class Workspace {
     if (existing) {
       return existing;
     }
-    const text = await readTextFile(path);
-    this.#deletedPaths.delete(path);
-    const document = new Document(path, text);
-    this.#documents.set(path, document);
-    for (const listener of this.#openedListeners) {
-      listener(document);
+    const pending = this.#pendingOpens.get(path);
+    if (pending) {
+      return pending;
     }
-    return document;
+    const load = (async () => {
+      const text = await readTextFile(path);
+      this.#deletedPaths.delete(path);
+      const document = new Document(path, text);
+      this.#documents.set(path, document);
+      for (const listener of this.#openedListeners) {
+        listener(document);
+      }
+      return document;
+    })();
+    this.#pendingOpens.set(path, load);
+    try {
+      return await load;
+    } finally {
+      this.#pendingOpens.delete(path);
+    }
   }
 
   /** Creates a file or folder, including missing parent directories. */
@@ -213,18 +231,26 @@ export class Workspace {
 
   /** Re-reads open, clean documents whose files appear in the batch. */
   async #reloadModified(paths: ReadonlySet<string>): Promise<void> {
+    const targets: Array<{ path: string; document: Document }> = [];
     for (const [path, document] of this.#documents) {
-      if (!paths.has(path) || document.dirty) {
-        continue;
-      }
-      try {
-        document.reload(await readTextFile(path));
-      } catch (err: unknown) {
-        // The file may have been deleted between the event and the read;
-        // deletion signaling owns that case.
-        console.error("failed to reload externally modified document", path, err);
+      if (paths.has(path) && !document.dirty) {
+        targets.push({ path, document });
       }
     }
+    if (targets.length === 0) {
+      return;
+    }
+    await Promise.all(
+      targets.map(async ({ path, document }) => {
+        try {
+          document.reload(await readTextFile(path));
+        } catch (err: unknown) {
+          // The file may have been deleted between the event and the read;
+          // deletion signaling owns that case.
+          console.error("failed to reload externally modified document", path, err);
+        }
+      }),
+    );
   }
 
   async #rescan(): Promise<void> {
@@ -238,33 +264,54 @@ export class Workspace {
   /**
    * External changes are reflected by rescanning the tree; an open document
    * counts as deleted once its path no longer appears anywhere in it.
+   * Walks the tree at most once regardless of how many documents are open.
    */
   #signalDeleted(): void {
-    for (const [path, document] of this.#documents) {
-      if (this.#deletedPaths.has(path)) {
+    if (this.#documents.size === 0) {
+      return;
+    }
+    const missing = new Set<string>();
+    for (const path of this.#documents.keys()) {
+      if (!this.#deletedPaths.has(path)) {
+        missing.add(path);
+      }
+    }
+    if (missing.size === 0) {
+      return;
+    }
+    pruneExistingPaths(this.#tree, missing);
+    for (const path of missing) {
+      const document = this.#documents.get(path);
+      if (document === undefined) {
         continue;
       }
-      if (!treeContains(this.#tree, path)) {
-        this.#deletedPaths.add(path);
-        this.#documents.delete(path);
-        for (const listener of this.#deletedListeners) {
-          listener(document);
-        }
+      this.#deletedPaths.add(path);
+      this.#documents.delete(path);
+      for (const listener of this.#deletedListeners) {
+        listener(document);
       }
     }
   }
 }
 
-function treeContains(entries: readonly FileEntry[], path: string): boolean {
+function pruneExistingPaths(
+  entries: readonly FileEntry[],
+  missing: Set<string>,
+): void {
+  if (missing.size === 0) {
+    return;
+  }
   for (const entry of entries) {
-    if (entry.path === path) {
-      return true;
+    if (missing.delete(entry.path) && missing.size === 0) {
+      return;
     }
-    if (entry.children && treeContains(entry.children, path)) {
-      return true;
+    if (entry.children !== undefined) {
+      pruneExistingPaths(entry.children, missing);
+      if (missing.size === 0) {
+        return;
+      }
     }
   }
-  return false;
 }
 
 export const workspace = new Workspace();

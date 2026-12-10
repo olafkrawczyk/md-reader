@@ -16,7 +16,7 @@ import { slugify } from "./markdownContract";
 import { outlineNavigationKey } from "./outline";
 import type { OutlineNavigationService } from "./outline";
 import { workspace } from "../core/workspace/workspace";
-import { readTextFile } from "../core/workspace/bridge";
+import { readTextFile, scanWorkspaceLinks } from "../core/workspace/bridge";
 
 export interface BacklinkItem {
   readonly sourcePath: string;
@@ -117,7 +117,7 @@ export async function openAtFragment(
   if (fragment === "" || outlineNav === null) {
     return;
   }
-  const document = workspace.documents.find((candidate) => candidate.path === path);
+  const document = workspace.getDocument(path);
   const headings =
     document !== undefined && outlineCache !== null ? outlineCache.get(document) : [];
   const place = resolveFragment(fragment, headings);
@@ -195,11 +195,20 @@ export interface ParsedLink {
   readonly snippet: string;
 }
 
+const EMPTY_PARSED_LINKS: readonly ParsedLink[] = [];
+const FALLBACK_READ_CONCURRENCY = 16;
+
 export function parseLinksFromText(text: string): readonly ParsedLink[] {
+  if (!text.includes("[[")) {
+    return EMPTY_PARSED_LINKS;
+  }
   const links: ParsedLink[] = [];
   const lines = text.split("\n");
   for (let i = 0; i < lines.length; i++) {
     const lineText = lines[i] ?? "";
+    if (!lineText.includes("[[")) {
+      continue;
+    }
     WIKILINK_REGEX.lastIndex = 0;
     let match: RegExpExecArray | null;
     while ((match = WIKILINK_REGEX.exec(lineText)) !== null) {
@@ -215,7 +224,53 @@ export function parseLinksFromText(text: string): readonly ParsedLink[] {
       }
     }
   }
-  return links;
+  return links.length === 0 ? EMPTY_PARSED_LINKS : links;
+}
+
+function linksEqual(
+  a: readonly ParsedLink[] | undefined,
+  b: readonly ParsedLink[],
+): boolean {
+  const left = a ?? EMPTY_PARSED_LINKS;
+  if (left.length !== b.length) {
+    return false;
+  }
+  for (let i = 0; i < left.length; i++) {
+    const x = left[i];
+    const y = b[i];
+    if (
+      x === undefined ||
+      y === undefined ||
+      x.target !== y.target ||
+      x.alias !== y.alias ||
+      x.line !== y.line ||
+      x.snippet !== y.snippet
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+async function runWithConcurrency<T>(
+  items: readonly T[],
+  limit: number,
+  worker: (item: T) => Promise<void>,
+): Promise<void> {
+  if (items.length === 0) {
+    return;
+  }
+  let nextIndex = 0;
+  const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      const item = items[idx];
+      if (item !== undefined) {
+        await worker(item);
+      }
+    }
+  });
+  await Promise.all(workers);
 }
 
 function dirname(path: string): string {
@@ -262,84 +317,133 @@ function stemOf(path: string): string {
   return dot === -1 ? name : name.slice(0, dot);
 }
 
-function collectAllFiles(entries: readonly FileEntry[]): string[] {
-  const paths: string[] = [];
+function collectTreeFiles(
+  entries: readonly FileEntry[],
+  mdFiles: string[],
+  nameCounts: Map<string, number>,
+): void {
   for (const entry of entries) {
     if (entry.kind === "file") {
-      paths.push(entry.path);
-    } else if (entry.children) {
-      paths.push(...collectAllFiles(entry.children));
+      const name = fileNameOf(entry.path).toLowerCase();
+      nameCounts.set(name, (nameCounts.get(name) ?? 0) + 1);
+      if (entry.path.endsWith(".md") || entry.path.endsWith(".markdown")) {
+        mdFiles.push(entry.path);
+      }
+    } else if (entry.children !== undefined) {
+      collectTreeFiles(entry.children, mdFiles, nameCounts);
     }
   }
-  return paths;
+}
+
+function stripMdExtension(lowerPath: string): string {
+  if (lowerPath.endsWith(".md")) {
+    return lowerPath.slice(0, -3);
+  }
+  if (lowerPath.endsWith(".markdown")) {
+    return lowerPath.slice(0, -9);
+  }
+  return lowerPath;
 }
 
 export class LinkIndexServiceImpl implements LinkIndexService {
   readonly #api: ExtensionApi;
   readonly #listeners = new Set<() => void>();
-  // Map of sourcePath -> links parsed from that file
+  // Map of sourcePath -> non-empty links parsed from that file. Files with
+  // zero links are tracked in #indexedFiles so incremental rescans skip them
+  // while backlink indexing only iterates files that actually contain links.
   readonly #fileLinks = new Map<string, readonly ParsedLink[]>();
-  // Cached per-path backlink snapshots: getBacklinks is read on every render
-  // through the store sources, so snapshots must be referentially stable
-  // between index mutations.
-  readonly #backlinksCache = new Map<string, readonly BacklinkItem[]>();
-  // The workspace tree is walked by every resolveTarget call, and
-  // getBacklinks makes one per link in the workspace — an O(files x links)
-  // re-walk that dominated opening a file. The derived file list is cached
-  // against the tree identity instead; the workspace replaces the array on
-  // every rescan, so identity is an exact staleness check.
+  readonly #indexedFiles = new Set<string>();
+  // Lazily built reverse backlinks map: targetPath -> incoming BacklinkItems.
+  // Invalidated whenever links or workspace tree change; makes getBacklinks()
+  // O(1) across file opens and tab switches.
+  #backlinksByTarget: Map<string, readonly BacklinkItem[]> | null = null;
+  // Derived workspace tree indices, recomputed once per tree identity change.
   #fileListTree: readonly FileEntry[] | null = null;
   #mdFiles: readonly string[] = [];
-  // Candidate path (lowercased, with and without extension) -> first file
-  // matching it, and lowercased stem -> every file with that stem. Both
-  // replace linear scans that ran once per link per backlink query.
   #byCandidate = new Map<string, string>();
   #byStem = new Map<string, string[]>();
-  // Lowercased filename -> occurrence count across the whole tree, cached
-  // against tree identity like #mdFiles: getBacklinks runs per render and the
-  // walk it feeds dominated the file-open path.
-  #nameCountsTree: readonly FileEntry[] | null = null;
+  #bySuffix = new Map<string, string>();
   #nameCounts = new Map<string, number>();
+  // Cached target completions per (tree, root) so QuickOpen and autocomplete
+  // never re-scan all markdown files on open or per keystroke.
+  #targetCompletions: readonly TargetCompletion[] | null = null;
+  #targetCompletionsRoot: string | null = null;
+  #reindexGeneration = 0;
 
   constructor(api: ExtensionApi) {
     this.#api = api;
   }
 
-  /** Markdown files in the workspace, recomputed only when the tree changes. */
-  #markdownFiles(): readonly string[] {
+  /** Syncs all tree-derived indices in a single pass when the tree identity changes. */
+  #syncTreeIndex(): readonly string[] {
     const tree = this.#api.workspace.tree;
     if (tree !== this.#fileListTree) {
       this.#fileListTree = tree;
-      this.#mdFiles = collectAllFiles(tree).filter(
-        (p) => p.endsWith(".md") || p.endsWith(".markdown"),
-      );
-      this.#byCandidate = new Map();
-      this.#byStem = new Map();
-      for (const file of this.#mdFiles) {
+      const mdFiles: string[] = [];
+      const nameCounts = new Map<string, number>();
+      collectTreeFiles(tree, mdFiles, nameCounts);
+      this.#mdFiles = mdFiles;
+      this.#nameCounts = nameCounts;
+
+      const byCandidate = new Map<string, string>();
+      const byStem = new Map<string, string[]>();
+      const bySuffix = new Map<string, string>();
+
+      for (const file of mdFiles) {
         const norm = normalizePath(file).toLowerCase();
-        // matchesCandidate accepts the path as written and the path with the
-        // markdown extension stripped; both are keys onto the same file.
-        // First file wins, matching the previous `find` semantics.
-        for (const key of [norm, norm.replace(/\.(md|markdown)$/, "")]) {
-          if (!this.#byCandidate.has(key)) {
-            this.#byCandidate.set(key, file);
-          }
+        const normNoExt = stripMdExtension(norm);
+        // matchesCandidate accepts the path as written and with the markdown
+        // extension stripped; first file wins.
+        if (!byCandidate.has(norm)) {
+          byCandidate.set(norm, file);
         }
+        if (normNoExt !== norm && !byCandidate.has(normNoExt)) {
+          byCandidate.set(normNoExt, file);
+        }
+
+        // Index path suffixes for O(1) slash-target fallback resolution.
+        if (!bySuffix.has(norm)) {
+          bySuffix.set(norm, file);
+        }
+        if (normNoExt !== norm && !bySuffix.has(normNoExt)) {
+          bySuffix.set(normNoExt, file);
+        }
+        let slash = norm.indexOf("/");
+        while (slash !== -1) {
+          const suffix = norm.slice(slash + 1);
+          if (suffix.length > 0) {
+            if (!bySuffix.has(suffix)) {
+              bySuffix.set(suffix, file);
+            }
+            const suffixNoExt = stripMdExtension(suffix);
+            if (suffixNoExt !== suffix && !bySuffix.has(suffixNoExt)) {
+              bySuffix.set(suffixNoExt, file);
+            }
+          }
+          slash = norm.indexOf("/", slash + 1);
+        }
+
         const stem = stemOf(file).toLowerCase();
-        const bucket = this.#byStem.get(stem);
+        const bucket = byStem.get(stem);
         if (bucket === undefined) {
-          this.#byStem.set(stem, [file]);
+          byStem.set(stem, [file]);
         } else {
           bucket.push(file);
         }
       }
+
+      this.#byCandidate = byCandidate;
+      this.#byStem = byStem;
+      this.#bySuffix = bySuffix;
+      this.#targetCompletions = null;
+      this.#backlinksByTarget = null;
     }
     return this.#mdFiles;
   }
 
-  /** The file a candidate path names, or null. Replaces a linear scan. */
+  /** The file a candidate path names, or null. */
   #lookupCandidate(candidate: string): string | null {
-    this.#markdownFiles();
+    this.#syncTreeIndex();
     return this.#byCandidate.get(normalizePath(candidate).toLowerCase()) ?? null;
   }
 
@@ -349,7 +453,7 @@ export class LinkIndexServiceImpl implements LinkIndexService {
     const normalizedTarget = splitTarget(target).file.trim().replace(/\\/g, "/");
     if (!normalizedTarget) return null;
 
-    const mdFiles = this.#markdownFiles();
+    this.#syncTreeIndex();
 
     const hasSlash = normalizedTarget.includes("/");
     const sourceDir = fromPath ? dirname(fromPath) : undefined;
@@ -390,19 +494,10 @@ export class LinkIndexServiceImpl implements LinkIndexService {
         }
       }
 
-      // Fallback: match by workspace-relative suffix
+      // Fallback: O(1) lookup by workspace-relative suffix
       const targetLower = cleanTarget.toLowerCase();
-      const suffixMatch = mdFiles.find((file) => {
-        const normFile = normalizePath(file).toLowerCase();
-        return (
-          normFile.endsWith(`/${targetLower}.md`) ||
-          normFile.endsWith(`/${targetLower}.markdown`) ||
-          normFile.endsWith(`/${targetLower}`) ||
-          normFile === `${targetLower}.md` ||
-          normFile === targetLower
-        );
-      });
-      if (suffixMatch) {
+      const suffixMatch = this.#bySuffix.get(targetLower);
+      if (suffixMatch !== undefined) {
         return suffixMatch;
       }
 
@@ -419,61 +514,62 @@ export class LinkIndexServiceImpl implements LinkIndexService {
     return null;
   }
 
-  getBacklinks(path: string): readonly BacklinkItem[] {
-    const cached = this.#backlinksCache.get(path);
-    if (cached !== undefined) {
-      return cached;
+  #ensureBacklinksIndex(): Map<string, readonly BacklinkItem[]> {
+    this.#syncTreeIndex();
+    if (this.#backlinksByTarget !== null) {
+      return this.#backlinksByTarget;
     }
 
-    // Count workspace filenames so colliding names (A/notes.md vs B/notes.md)
-    // can be shown with their directory to stay distinguishable. Cached
-    // against tree identity like #markdownFiles.
-    const tree = this.#api.workspace.tree;
-    if (tree !== this.#nameCountsTree) {
-      this.#nameCountsTree = tree;
-      this.#nameCounts = new Map();
-      for (const file of collectAllFiles(tree)) {
-        const name = fileNameOf(file).toLowerCase();
-        this.#nameCounts.set(name, (this.#nameCounts.get(name) ?? 0) + 1);
-      }
-    }
     const nameCounts = this.#nameCounts;
-
     const root = this.#api.workspace.root;
     const rootNorm = root ? normalizePath(root) : "";
-
-    const backlinks: BacklinkItem[] = [];
+    const byTarget = new Map<string, BacklinkItem[]>();
 
     for (const [sourcePath, links] of this.#fileLinks) {
-      if (sourcePath === path) {
-        continue; // Skip self-links
+      if (links.length === 0) {
+        continue;
       }
+      const name = fileNameOf(sourcePath);
+      const isDuplicate = (nameCounts.get(name.toLowerCase()) ?? 0) > 1;
+      let sourceName = name;
+      if (isDuplicate) {
+        const normSource = normalizePath(sourcePath);
+        const relative =
+          rootNorm && normSource.startsWith(`${rootNorm}/`)
+            ? normSource.slice(rootNorm.length + 1)
+            : normSource;
+        if (relative !== name) {
+          sourceName = relative;
+        }
+      }
+
       for (const link of links) {
         const resolved = this.resolveTarget(link.target, sourcePath);
-        if (resolved === path) {
-          const name = fileNameOf(sourcePath);
-          const nameKey = name.toLowerCase();
-          const isDuplicate = (nameCounts.get(nameKey) ?? 0) > 1;
-          const normSource = normalizePath(sourcePath);
-          const relative =
-            rootNorm && normSource.startsWith(`${rootNorm}/`)
-              ? normSource.slice(rootNorm.length + 1)
-              : normSource;
-          const displayPath = relative !== name ? relative : undefined;
-          backlinks.push({
-            sourcePath,
-            sourceName: isDuplicate && displayPath ? displayPath : name,
-            target: link.target,
-            alias: link.alias,
-            line: link.line,
-            snippet: link.snippet,
-          });
+        if (resolved === null || resolved === sourcePath) {
+          continue;
         }
+        let bucket = byTarget.get(resolved);
+        if (bucket === undefined) {
+          bucket = [];
+          byTarget.set(resolved, bucket);
+        }
+        bucket.push({
+          sourcePath,
+          sourceName,
+          target: link.target,
+          alias: link.alias,
+          line: link.line,
+          snippet: link.snippet,
+        });
       }
     }
 
-    this.#backlinksCache.set(path, backlinks);
-    return backlinks;
+    this.#backlinksByTarget = byTarget;
+    return byTarget;
+  }
+
+  getBacklinks(path: string): readonly BacklinkItem[] {
+    return this.#ensureBacklinksIndex().get(path) ?? EMPTY_BACKLINKS;
   }
 
   backlinksSource(path: string): StoreSource<readonly BacklinkItem[]> {
@@ -490,25 +586,21 @@ export class LinkIndexServiceImpl implements LinkIndexService {
   }
 
   getTargetCompletions(): readonly TargetCompletion[] {
-    const mdFiles = this.#markdownFiles();
+    const mdFiles = this.#syncTreeIndex();
     const root = this.#api.workspace.root;
-    const rootNorm = root ? normalizePath(root) : "";
-
-    // Count lowercase stems to detect collisions
-    const stemCounts = new Map<string, number>();
-    for (const file of mdFiles) {
-      const stemKey = stemOf(file).toLowerCase();
-      stemCounts.set(stemKey, (stemCounts.get(stemKey) ?? 0) + 1);
+    if (this.#targetCompletions !== null && this.#targetCompletionsRoot === root) {
+      return this.#targetCompletions;
     }
-
-    return mdFiles.map((file) => {
+    const rootNorm = root ? normalizePath(root) : "";
+    const completions = mdFiles.map((file) => {
       const stem = stemOf(file);
       const stemKey = stem.toLowerCase();
-      const isDuplicate = (stemCounts.get(stemKey) ?? 0) > 1;
+      const isDuplicate = (this.#byStem.get(stemKey)?.length ?? 0) > 1;
       const normFile = normalizePath(file);
-      const relative = rootNorm && normFile.startsWith(`${rootNorm}/`)
-        ? normFile.slice(rootNorm.length + 1)
-        : normFile;
+      const relative =
+        rootNorm && normFile.startsWith(`${rootNorm}/`)
+          ? normFile.slice(rootNorm.length + 1)
+          : normFile;
       const relWithoutExt = relative.endsWith(".md")
         ? relative.slice(0, -3)
         : relative.endsWith(".markdown")
@@ -521,21 +613,38 @@ export class LinkIndexServiceImpl implements LinkIndexService {
         detail: relative !== label ? relative : undefined,
       };
     });
+    this.#targetCompletions = completions;
+    this.#targetCompletionsRoot = root;
+    return completions;
   }
 
   indexFile(path: string, text: string): void {
     const links = parseLinksFromText(text);
-    this.#fileLinks.set(path, links);
+    this.#indexedFiles.add(path);
+    const previous = this.#fileLinks.get(path);
+    if (linksEqual(previous, links)) {
+      return;
+    }
+    if (links.length === 0) {
+      this.#fileLinks.delete(path);
+    } else {
+      this.#fileLinks.set(path, links);
+    }
     this.#notify();
   }
 
   removeFile(path: string): void {
+    this.#indexedFiles.delete(path);
     if (this.#fileLinks.delete(path)) {
       this.#notify();
     }
   }
 
   retargetFile(from: string, to: string): void {
+    const wasIndexed = this.#indexedFiles.delete(from);
+    if (wasIndexed) {
+      this.#indexedFiles.add(to);
+    }
     const existing = this.#fileLinks.get(from);
     if (existing !== undefined) {
       this.#fileLinks.delete(from);
@@ -545,56 +654,130 @@ export class LinkIndexServiceImpl implements LinkIndexService {
   }
 
   async reindexAll(): Promise<void> {
-    const mdFiles = this.#markdownFiles();
+    const generation = ++this.#reindexGeneration;
+    const mdFiles = this.#syncTreeIndex();
     const currentFiles = new Set(mdFiles);
 
     // Drop removed files from the link index.
+    let changed = false;
+    for (const path of this.#indexedFiles) {
+      if (!currentFiles.has(path)) {
+        this.#indexedFiles.delete(path);
+      }
+    }
     for (const path of this.#fileLinks.keys()) {
       if (!currentFiles.has(path)) {
         this.#fileLinks.delete(path);
+        changed = true;
       }
     }
 
-    // Incremental: only read files not already indexed.
-    const missing = mdFiles.filter((path) => !this.#fileLinks.has(path));
-    await Promise.all(
-      missing.map(async (path) => {
-        try {
-          const content = await readTextFile(path);
-          const links = parseLinksFromText(content);
-          this.#fileLinks.set(path, links);
-        } catch {
-          // Skip unreadable files
+    // Incremental: only scan files not already indexed.
+    const isInitialFullScan = this.#indexedFiles.size === 0;
+    const missing = mdFiles.filter((path) => !this.#indexedFiles.has(path));
+
+    if (missing.length > 0) {
+      const scanned = await this.#scanFiles(
+        missing,
+        isInitialFullScan && missing.length === mdFiles.length,
+      );
+      if (generation !== this.#reindexGeneration) {
+        return;
+      }
+      for (const path of missing) {
+        this.#indexedFiles.add(path);
+      }
+      for (const [path, links] of scanned) {
+        if (!currentFiles.has(path)) {
+          continue;
         }
-      }),
-    );
-    this.#notify();
+        // Keep in-memory dirty edits authoritative over disk scans.
+        const openDoc = this.#api.workspace.getDocument(path);
+        if (openDoc?.dirty) {
+          continue;
+        }
+        if (!linksEqual(this.#fileLinks.get(path), links)) {
+          if (links.length === 0) {
+            this.#fileLinks.delete(path);
+          } else {
+            this.#fileLinks.set(path, links);
+          }
+          changed = true;
+        }
+      }
+    }
+
+    if (changed || this.#backlinksByTarget === null) {
+      this.#notify();
+    }
   }
 
   /** Re-reads externally modified files that are not already held open in memory. */
   async reindexPaths(paths: readonly string[]): Promise<void> {
-    const openPaths = new Set(this.#api.workspace.documents.map((d) => d.path));
     const mdPaths = paths.filter(
-      (p) => (p.endsWith(".md") || p.endsWith(".markdown")) && !openPaths.has(p),
+      (p) =>
+        (p.endsWith(".md") || p.endsWith(".markdown")) &&
+        this.#api.workspace.getDocument(p) === undefined,
     );
     if (mdPaths.length === 0) {
       return;
     }
-    await Promise.all(
-      mdPaths.map(async (path) => {
-        try {
-          const content = await readTextFile(path);
-          this.#fileLinks.set(path, parseLinksFromText(content));
-        } catch {
-          // Skip unreadable files
+    const scanned = await this.#scanFiles(mdPaths, false);
+    let changed = false;
+    for (const path of mdPaths) {
+      this.#indexedFiles.add(path);
+      const links = scanned.get(path) ?? EMPTY_PARSED_LINKS;
+      if (!linksEqual(this.#fileLinks.get(path), links)) {
+        if (links.length === 0) {
+          this.#fileLinks.delete(path);
+        } else {
+          this.#fileLinks.set(path, links);
         }
-      }),
-    );
-    this.#notify();
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.#notify();
+    }
+  }
+
+  /**
+   * Scans markdown files for wikilinks using the parallel native Rust command,
+   * falling back to bounded-concurrency `readTextFile` calls when running
+   * against test stubs that do not implement `scan_workspace_links`.
+   */
+  async #scanFiles(
+    paths: readonly string[],
+    fullWorkspaceScan: boolean,
+  ): Promise<Map<string, readonly ParsedLink[]>> {
+    const result = new Map<string, readonly ParsedLink[]>();
+    try {
+      const nativeScanned = await scanWorkspaceLinks(
+        fullWorkspaceScan ? undefined : paths,
+      );
+      for (const entry of nativeScanned) {
+        result.set(entry.path, entry.links);
+      }
+      return result;
+    } catch {
+      // Fallback for stubbed IPC environments without scan_workspace_links.
+    }
+    await runWithConcurrency(paths, FALLBACK_READ_CONCURRENCY, async (path) => {
+      try {
+        const content = await readTextFile(path);
+        const links = parseLinksFromText(content);
+        if (links.length > 0) {
+          result.set(path, links);
+        }
+      } catch {
+        // Skip unreadable files
+      }
+    });
+    return result;
   }
 
   #notify(): void {
-    this.#backlinksCache.clear();
+    this.#backlinksByTarget = null;
     for (const listener of this.#listeners) {
       listener();
     }

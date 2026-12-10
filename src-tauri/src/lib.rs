@@ -124,7 +124,8 @@ pub fn run() {
             workspace::rename_entry,
             workspace::copy_entry,
             workspace::delete_entry,
-            workspace::workspace_search
+            workspace::workspace_search,
+            workspace::scan_workspace_links
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

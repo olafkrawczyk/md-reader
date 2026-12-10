@@ -72,3 +72,23 @@ export function workspaceSearch(
     maxResults,
   });
 }
+
+export interface ScannedLink {
+  readonly target: string;
+  readonly alias?: string | undefined;
+  readonly line: number;
+  readonly snippet: string;
+}
+
+export interface ScannedFileLinks {
+  readonly path: string;
+  readonly links: readonly ScannedLink[];
+}
+
+export function scanWorkspaceLinks(
+  paths?: readonly string[],
+): Promise<readonly ScannedFileLinks[]> {
+  return invoke<readonly ScannedFileLinks[]>("scan_workspace_links", {
+    paths: paths === undefined ? null : [...paths],
+  });
+}

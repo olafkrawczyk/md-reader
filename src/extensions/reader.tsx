@@ -224,6 +224,12 @@ const renderer = unified()
   })
   .use(rehypeStringify, { allowDangerousHtml: true });
 
+// Weakly caches rendered HTML against the parsed AST object identity so
+// switching back and forth between already-open tabs skips remark-rehype +
+// rehype-stringify completely, while automatically invalidating and GC-ing
+// whenever the document text changes or the AST cache evicts it.
+const renderedHtmlCache = new WeakMap<object, Map<string, string>>();
+
 /**
  * Resolves local image sources to Tauri asset protocol URLs.
  * Leaves absolute URLs (http:, https:, data:, etc.) untouched.
@@ -363,13 +369,19 @@ function resolveFocusIndex(
   const hit = findContainingUnit(units, focalY);
   if (hit !== -1) return hit;
 
-  // Band sits in a margin gap between unit i and unit i + 1.
+  // Band sits in a margin gap between unit i and unit i + 1; binary search
+  // for the first unit starting at or below focalY.
+  let low = 0;
+  let high = units.length - 1;
   let nextIndex = units.length - 1;
-  for (let i = 0; i < units.length; i++) {
-    const unit = units[i];
+  while (low <= high) {
+    const mid = (low + high) >> 1;
+    const unit = units[mid];
     if (unit !== undefined && unit.top >= focalY) {
-      nextIndex = i;
-      break;
+      nextIndex = mid;
+      high = mid - 1;
+    } else {
+      low = mid + 1;
     }
   }
   // Hold previous focus when it was one of the two bordering units (hysteresis).
@@ -645,12 +657,25 @@ function ReaderPane(api: ExtensionApi) {
       if (document === null || astCache === null || text === null) {
         return null;
       }
-      const hast = renderer.runSync(astCache.get(document));
+      const ast = astCache.get(document);
+      const cacheKey = `${document.path}\0${bionicReading ? "1" : "0"}`;
+      let variants = renderedHtmlCache.get(ast);
+      const cached = variants?.get(cacheKey);
+      if (cached !== undefined) {
+        return cached;
+      }
+      const hast = renderer.runSync(ast);
       resolveImageSources(hast, document.path);
       if (bionicReading) {
         applyBionicReading(hast, false);
       }
-      return renderer.stringify(hast);
+      const output = renderer.stringify(hast);
+      if (variants === undefined) {
+        variants = new Map();
+        renderedHtmlCache.set(ast, variants);
+      }
+      variants.set(cacheKey, output);
+      return output;
     }, [document, astCache, text, bionicReading]);
 
     // Highlighting runs after the plain markup has painted: it costs ~8.5ms
@@ -775,21 +800,25 @@ function ReaderPane(api: ExtensionApi) {
 
     usePendingJump(outlineNav, document, html);
 
-    // Outline scroll tracking
+    // Outline scroll tracking: cache heading nodes per html change and
+    // coalesce scroll events to one animation frame to avoid querying the DOM
+    // on every scroll tick.
     useEffect(() => {
       const container = containerRef.current;
       if (container === null || outlineNav === null) {
         return;
       }
+      const headings = Array.from(
+        container.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6"),
+      );
+      if (headings.length === 0) {
+        return;
+      }
       const scrollParent = container.closest(".mdr-pane") ?? container;
+      let raf = 0;
 
-      const handleScroll = (): void => {
-        const headings = Array.from(
-          container.querySelectorAll<HTMLElement>("h1, h2, h3, h4, h5, h6"),
-        );
-        if (headings.length === 0) {
-          return;
-        }
+      const updateActiveHeading = (): void => {
+        raf = 0;
         const parentRect = scrollParent.getBoundingClientRect();
         let currentHeading: HTMLElement | null = null;
         for (const heading of headings) {
@@ -808,10 +837,19 @@ function ReaderPane(api: ExtensionApi) {
         }
       };
 
+      const handleScroll = (): void => {
+        if (raf === 0) {
+          raf = requestAnimationFrame(updateActiveHeading);
+        }
+      };
+
       scrollParent.addEventListener("scroll", handleScroll, { passive: true });
-      handleScroll();
+      updateActiveHeading();
       return () => {
         scrollParent.removeEventListener("scroll", handleScroll);
+        if (raf !== 0) {
+          cancelAnimationFrame(raf);
+        }
       };
     }, [outlineNav, html]);
 
@@ -870,10 +908,12 @@ function ReaderPane(api: ExtensionApi) {
       }
 
       let units: FocusUnit[] = [];
+      let cachedBand = 0;
       let focusedIndex = -1;
       let ancestorIndex = -1;
 
       const buildCache = (): void => {
+        cachedBand = getFocusBand(container, pane);
         const elements = Array.from(
           container.querySelectorAll<HTMLElement>("[data-focus-unit]"),
         );
@@ -927,8 +967,7 @@ function ReaderPane(api: ExtensionApi) {
         if (units.length === 0) {
           return;
         }
-        const band = getFocusBand(container, pane);
-        const focalY = pane.scrollTop + band;
+        const focalY = pane.scrollTop + cachedBand;
         setFocusClasses(resolveFocusIndex(units, focalY, focusedIndex));
       };
 

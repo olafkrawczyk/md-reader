@@ -48,6 +48,11 @@ export const noPendingJump: StoreSource<PendingJump | null> = storeSource(
   () => () => {},
 );
 
+const noActiveHeading: StoreSource<string | null> = storeSource(
+  () => null,
+  () => () => {},
+);
+
 export const outlineNavigationKey = serviceKey<OutlineNavigationService>("mdr.outline.navigation");
 
 export class OutlineNavigationServiceImpl implements OutlineNavigationService {
@@ -215,9 +220,7 @@ function OutlinePane(api: ExtensionApi) {
     const text = useDocumentText(document);
     const outlineCache = useService(api.services, mdOutlineCacheKey);
     const nav = useService(api.services, outlineNavigationKey);
-    const activeHeadingId = useStoreValue(
-      nav?.activeHeadingSource ?? storeSource(() => null, () => () => {}),
-    );
+    const activeHeadingId = useStoreValue(nav?.activeHeadingSource ?? noActiveHeading);
 
     const headings = useMemo<readonly DocumentHeading[]>(() => {
       if (!document || !outlineCache || text === null) {
@@ -254,37 +257,65 @@ function OutlinePane(api: ExtensionApi) {
   };
 }
 
+interface OutlinePopoverProps {
+  readonly api: ExtensionApi;
+  readonly activeDoc: Document;
+  readonly onClose: () => void;
+}
+
+/**
+ * Mounted only while the outline popover is open so closed popovers never
+ * subscribe to document text edits (avoiding synchronous markdown AST parses
+ * on every keystroke in Edit mode) or active-heading scroll updates.
+ */
+function OutlinePopover({ api, activeDoc, onClose }: OutlinePopoverProps): JSX.Element {
+  const text = useDocumentText(activeDoc);
+  const outlineCache = useService(api.services, mdOutlineCacheKey);
+  const nav = useService(api.services, outlineNavigationKey);
+  const activeHeadingId = useStoreValue(nav?.activeHeadingSource ?? noActiveHeading);
+
+  const headings = useMemo<readonly DocumentHeading[]>(() => {
+    if (!outlineCache || text === null) {
+      return [];
+    }
+    return outlineCache.get(activeDoc);
+  }, [activeDoc, outlineCache, text]);
+
+  const handleSelect = useCallback(
+    (heading: DocumentHeading) => {
+      nav?.jumpToHeading(heading.id, heading.line);
+      onClose();
+    },
+    [nav, onClose],
+  );
+
+  return (
+    <div className="mdr-outline-popover" role="dialog" aria-label="Outline">
+      <div className="mdr-outline-popover-title">Document Outline</div>
+      <div className="mdr-outline-popover-content">
+        <OutlineList
+          headings={headings}
+          activeHeadingId={activeHeadingId}
+          onSelect={handleSelect}
+        />
+      </div>
+    </div>
+  );
+}
+
 function OutlineToolbarControl(api: ExtensionApi) {
   return function OutlineToolbarControl(): JSX.Element | null {
     const [open, setOpen] = useState(false);
     const activeDoc = useStoreValue(api.router.activeSource);
-    const text = useDocumentText(activeDoc);
-    const outlineCache = useService(api.services, mdOutlineCacheKey);
-    const nav = useService(api.services, outlineNavigationKey);
     const wrapperRef = useRef<HTMLDivElement | null>(null);
-
-    const activeHeadingId = useStoreValue(
-      nav?.activeHeadingSource ?? storeSource(() => null, () => () => {}),
-    );
-
-    const headings = useMemo<readonly DocumentHeading[]>(() => {
-      if (!activeDoc || !outlineCache || text === null) {
-        return [];
-      }
-      return outlineCache.get(activeDoc);
-    }, [activeDoc, outlineCache, text]);
 
     const handleToggle = useCallback(() => {
       setOpen((prev) => !prev);
     }, []);
 
-    const handleSelect = useCallback(
-      (heading: DocumentHeading) => {
-        nav?.jumpToHeading(heading.id, heading.line);
-        setOpen(false);
-      },
-      [nav],
-    );
+    const handleClose = useCallback(() => {
+      setOpen(false);
+    }, []);
 
     useEffect(() => {
       if (!open) return;
@@ -324,16 +355,7 @@ function OutlineToolbarControl(api: ExtensionApi) {
           <OutlineIcon />
         </QuietButton>
         {open && (
-          <div className="mdr-outline-popover" role="dialog" aria-label="Outline">
-            <div className="mdr-outline-popover-title">Document Outline</div>
-            <div className="mdr-outline-popover-content">
-              <OutlineList
-                headings={headings}
-                activeHeadingId={activeHeadingId}
-                onSelect={handleSelect}
-              />
-            </div>
-          </div>
+          <OutlinePopover api={api} activeDoc={activeDoc} onClose={handleClose} />
         )}
       </div>
     );

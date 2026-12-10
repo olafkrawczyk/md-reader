@@ -21,16 +21,26 @@ const PLAIN_TEXT_EXTENSIONS: ReadonlySet<string> = new Set(["txt", "text"]);
 
 export class DocumentTypeRegistry {
   readonly #claims: DocumentTypeClaim[] = [];
+  readonly #byExtension = new Map<string, DocumentTypeClaim>();
+  readonly #displayableExtensions = new Set<string>(PLAIN_TEXT_EXTENSIONS);
 
   /**
    * Claims a document type. `extensions` are file extensions without a
    * leading dot (e.g. `["md", "markdown"]`), matched case-insensitively.
    */
   register(type: DocumentType, extensions: readonly string[]): void {
-    this.#claims.push({
+    const normalized = extensions.map((ext) => ext.toLowerCase());
+    const claim: DocumentTypeClaim = {
       type,
-      extensions: new Set(extensions.map((ext) => ext.toLowerCase())),
-    });
+      extensions: new Set(normalized),
+    };
+    this.#claims.push(claim);
+    for (const ext of normalized) {
+      if (!this.#byExtension.has(ext)) {
+        this.#byExtension.set(ext, claim);
+      }
+      this.#displayableExtensions.add(ext);
+    }
   }
 
   /** The claim matching the path's extension, if any. */
@@ -40,12 +50,7 @@ export class DocumentTypeRegistry {
       return null;
     }
     const ext = path.slice(dot + 1).toLowerCase();
-    for (const claim of this.#claims) {
-      if (claim.extensions.has(ext)) {
-        return claim;
-      }
-    }
-    return null;
+    return this.#byExtension.get(ext) ?? null;
   }
 
   /**
@@ -54,11 +59,7 @@ export class DocumentTypeRegistry {
    * by the display filter and name normalization.
    */
   isDisplayableExtension(ext: string): boolean {
-    const normalized = ext.toLowerCase();
-    return (
-      this.claimForPath(`name.${normalized}`) !== null ||
-      PLAIN_TEXT_EXTENSIONS.has(normalized)
-    );
+    return this.#displayableExtensions.has(ext.toLowerCase());
   }
 
   typeForPath(path: string): DocumentType {
