@@ -23,6 +23,7 @@ import { outlineNavigationKey, usePendingJump } from "./outline";
 import type { OutlineJumpTarget } from "./outline";
 import { createWikilinkCompletion } from "./links";
 import { linkIndexKey } from "./links";
+import { textChanges } from "./textChanges";
 import type { RenderMermaid } from "./markdownContract";
 import { mermaidCodeLanguages, mermaidLinter, mermaidPreloadOnEdit, mermaidTemplateCompletion } from "./mermaidEditor";
 
@@ -222,26 +223,6 @@ class EditorSearchTarget implements SearchTarget {
   }
 }
 
-/** The single replaced region between two texts, so positions outside it hold. */
-function minimalChange(
-  from: string,
-  to: string,
-): { from: number; to: number; insert: string } {
-  const shorter = Math.min(from.length, to.length);
-  let start = 0;
-  while (start < shorter && from[start] === to[start]) {
-    start += 1;
-  }
-  let tail = 0;
-  while (
-    tail < shorter - start &&
-    from[from.length - 1 - tail] === to[to.length - 1 - tail]
-  ) {
-    tail += 1;
-  }
-  return { from: start, to: from.length - tail, insert: to.slice(start, to.length - tail) };
-}
-
 /**
  * Rebuilds a tab's editor as it was left: scroll, selection and undo history.
  * Extensions are swapped for fresh ones because the saved ones may close over
@@ -258,7 +239,7 @@ function restoreEditor(
       ? {}
       : {
           // CodeMirror normalizes line breaks, so compare like with like.
-          changes: minimalChange(saved.state.doc.toString(), text.replace(/\r\n?/g, "\n")),
+          changes: textChanges(saved.state.doc.toString(), text.replace(/\r\n?/g, "\n")),
         }),
     effects: [StateEffect.reconfigure.of(extensions), setFindQuery.of(null)],
     annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],

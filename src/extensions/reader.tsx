@@ -524,16 +524,20 @@ function scrollRangeIntoView(range: Range): void {
 class ReaderSearchTarget implements SearchTarget {
   readonly #listeners = new Set<(state: MatchState) => void>();
   readonly #container: HTMLElement;
+  readonly #onBeforeScroll: () => void;
   readonly #observer: MutationObserver;
   #query: string | null = null;
   #ranges: readonly Range[] = [];
   #currentIndex = 0;
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, onBeforeScroll: () => void) {
     this.#container = container;
+    this.#onBeforeScroll = onBeforeScroll;
     this.#observer = new MutationObserver(() => {
       if (this.#query !== null) {
-        this.#apply(this.#query, this.#currentIndex);
+        // Content was re-rendered or another tab took over: repaint only.
+        // Scrolling here would drag the page off the tab's own position.
+        this.#collect(this.#query, this.#currentIndex);
       }
     });
     this.#observer.observe(container, { childList: true, subtree: true });
@@ -592,11 +596,15 @@ class ReaderSearchTarget implements SearchTarget {
   }
 
   #apply(query: string, currentIndex: number): void {
+    this.#collect(query, currentIndex);
+    this.#scrollToCurrent();
+  }
+
+  #collect(query: string, currentIndex: number): void {
     this.#query = query;
     this.#ranges = collectMatchRanges(this.#container, query);
     this.#currentIndex = Math.min(currentIndex, Math.max(this.#ranges.length - 1, 0));
     this.#paint();
-    this.#scrollToCurrent();
     this.#emit();
   }
 
@@ -619,6 +627,7 @@ class ReaderSearchTarget implements SearchTarget {
   #scrollToCurrent(): void {
     const current = this.#ranges[this.#currentIndex];
     if (current !== undefined) {
+      this.#onBeforeScroll();
       scrollRangeIntoView(current);
     }
   }
@@ -701,18 +710,25 @@ function ReaderPane(api: ExtensionApi) {
       const observer = new ResizeObserver(() => {
         pane.scrollTop = target;
       });
-      const userInput = ["wheel", "pointerdown", "touchstart", "keydown"] as const;
+      // Pointer input counts only inside the pane: the clicks that open or
+      // switch a tab must not end its own restore. Keys count anywhere.
+      const inputs = [
+        [pane, "wheel"],
+        [pane, "pointerdown"],
+        [pane, "touchstart"],
+        [window, "keydown"],
+      ] as const;
       const stopSettling = (): void => {
         settling = false;
         observer.disconnect();
-        for (const type of userInput) {
-          window.removeEventListener(type, stopSettling, true);
+        for (const [source, type] of inputs) {
+          source.removeEventListener(type, stopSettling, true);
         }
       };
       if (settling) {
         observer.observe(container);
-        for (const type of userInput) {
-          window.addEventListener(type, stopSettling, { capture: true, passive: true });
+        for (const [source, type] of inputs) {
+          source.addEventListener(type, stopSettling, { capture: true, passive: true });
         }
       }
       stopSettlingRef.current = stopSettling;
@@ -808,7 +824,7 @@ function ReaderPane(api: ExtensionApi) {
       const existing = targetRef.current;
       if (existing === null || existing.container !== container) {
         existing?.destroy();
-        targetRef.current = new ReaderSearchTarget(container);
+        targetRef.current = new ReaderSearchTarget(container, () => stopSettlingRef.current());
       }
       return targetRef.current;
     }, []);

@@ -223,6 +223,30 @@ check("user scroll wins over late growth", async (page) => {
   assert((await paneTop(page)) < 1200, "page snapped back after the user scrolled");
 });
 
+check("double-clicking a tab still restores after late growth", async (page) => {
+  await returnToUnfinishedA(page);
+  await tab(page, "a.md").dblclick();
+  await frames(page);
+  await finishLoading(page);
+  await expectTop(page, 1200, "a.md after double-click and growth");
+});
+
+check("open find bar does not move a restored tab", async (page) => {
+  await open(page, "a.md");
+  await open(page, "b.md");
+  await page.keyboard.press("Meta+f");
+  await page.keyboard.type("paragraph 150");
+  await page.waitForFunction(
+    (selector) => document.querySelector(selector).scrollTop > 0,
+    READER_PANE,
+  );
+  await setPaneTop(page, 300);
+  await go(page, "a.md");
+  await expectTop(page, 0, "a.md");
+  await go(page, "b.md");
+  await expectTop(page, 300, "b.md");
+});
+
 check("jump beats saved offset", async (page) => {
   await open(page, "a.md");
   await setPaneTop(page, 1200);
@@ -385,6 +409,31 @@ check("background change keeps cursor", async (page) => {
   );
 });
 
+check("scattered background changes keep cursor and undo in place", async (page) => {
+  await editTabs(page);
+  await placeCursor(page, "a", 100);
+  await page.keyboard.press("Delete");
+  await savedText(page, "a.md", "a pargraph 100 ");
+  const before = await topLine(page);
+  await go(page, "b.md");
+  await page.evaluate((path) => {
+    const T = window.__TAURI_INTERNALS__;
+    T._files[path] = T._files[path]
+      .replace("a paragraph 2 ", "a changed paragraph 2 ")
+      .replace("a paragraph 190 ", "a changed paragraph 190 ");
+    T.emitFsEvent({ changed: [], modified: [path] });
+  }, `${DIR}/a.md`);
+  await page.waitForTimeout(500);
+  await go(page, "a.md");
+  assertSameLine(await topLine(page), before, "after scattered changes");
+  await page.keyboard.press("Meta+z");
+  const text = await savedText(page, "a.md", "a paragraph 100 ");
+  const want = FILES["a.md"]
+    .replace("a paragraph 2 ", "a changed paragraph 2 ")
+    .replace("a paragraph 190 ", "a changed paragraph 190 ");
+  assert(text === want, "undo misplaced text or reverted a background change");
+});
+
 check("CRLF file stays clean", async (page) => {
   await open(page, "crlf.md");
   await open(page, "b.md");
@@ -434,7 +483,9 @@ async function main() {
   try {
     await waitForServer();
     browser = await chromium.launch();
-    for (const { name, fn } of CHECKS) {
+    const queue = CHECKS.map((entry, index) => ({ ...entry, index }));
+    const results = [];
+    const runCheck = async ({ name, fn, index }) => {
       const context = await browser.newContext({ viewport: { width: 1400, height: 900 } });
       await context.addInitScript(tauriStubInit, { dir: DIR, files: FILES });
       const page = await context.newPage();
@@ -447,13 +498,22 @@ async function main() {
         await page.locator(".mdr-explorer-row", { hasText: "a.md" }).waitFor();
         await fn(page);
         assert(pageErrors.length === 0, `page errors: ${pageErrors.join("; ")}`);
-        console.log(`- ${name} ... OK`);
+        results[index] = `- ${name} ... OK`;
       } catch (error) {
         failures++;
-        console.log(`- ${name} ... FAILED: ${error.message}`);
+        results[index] = `- ${name} ... FAILED: ${error.message}`;
       }
       await context.close();
-    }
+    };
+    // Contexts are isolated, so checks run three at a time.
+    await Promise.all(
+      Array.from({ length: 3 }, async () => {
+        for (let next = queue.shift(); next !== undefined; next = queue.shift()) {
+          await runCheck(next);
+        }
+      }),
+    );
+    console.log(results.join("\n"));
   } finally {
     await browser?.close();
     vite.kill("SIGTERM");
