@@ -53,6 +53,7 @@
     "test:cliopen": "node tests/cli-open-status.mjs",
     "test:print": "node tests/print-css.mjs",
     "test:pdf": "node tests/pdf-export.mjs",
+    "test:tabscroll": "node tests/tab-scroll.mjs",
     "test:perf": "node tests/large-workspace-perf.mjs"
   },
   "dependencies": {

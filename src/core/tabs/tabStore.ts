@@ -3,6 +3,7 @@ import { autosave, reportSafetyError, requestCloseDecision } from "../safety";
 import { workspace } from "../workspace/workspace";
 import { storeSource } from "../state/store";
 import type { StoreSource } from "../state/store";
+import { dropViewPosition } from "./viewPositions";
 
 type TabsListener = () => void;
 
@@ -326,6 +327,7 @@ class TabStore {
     const document = workspace.getDocument(path);
     if (document !== undefined) {
       autosave.forget(document);
+      dropViewPosition(document);
     }
     this.#paths = this.#paths.filter((candidate) => candidate !== path);
     if (this.#activePath === path) {
@@ -344,6 +346,7 @@ class TabStore {
     const document = workspace.getDocument(path);
     if (document !== undefined) {
       autosave.forget(document);
+      dropViewPosition(document);
     }
     this.#paths = remaining;
     if (!wasActive) {

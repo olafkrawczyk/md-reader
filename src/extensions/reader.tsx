@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSyncExternalStore } from "react";
 import type { JSX } from "react";
 import { unified } from "unified";
 import remarkRehype from "remark-rehype";
@@ -10,6 +10,7 @@ import { isMermaidCode, useMermaidDiagrams } from "./readerMermaid";
 import { swapTaskMarker } from "./taskTicks";
 import { useService, useStoreValue } from "../core/state/storeHooks";
 import type { Document } from "../core/workspace/document";
+import { viewPosition } from "../core/tabs/viewPositions";
 import { searchTargetRegistryKey } from "../core/search/searchTypes";
 import type { MatchState, SearchTarget } from "../core/search/searchTypes";
 import { openUrl } from "@tauri-apps/plugin-opener";
@@ -652,6 +653,7 @@ function ReaderPane(api: ExtensionApi) {
     const bionicReading = useSettingBoolean(api, "bionicReading", false);
     const focusMode = useSettingBoolean(api, "focusMode", false);
     const prevFocusModeRef = useRef(focusMode);
+    const stopSettlingRef = useRef<() => void>(() => undefined);
 
     const html = useMemo<string | null>(() => {
       if (document === null || astCache === null || text === null) {
@@ -677,6 +679,55 @@ function ReaderPane(api: ExtensionApi) {
       variants.set(cacheKey, output);
       return output;
     }, [document, astCache, text, bionicReading]);
+
+    // Per-tab scroll: every document shares this pane's scroller, so the
+    // offset is recorded as the user scrolls and put back before paint when
+    // another document takes over. Late images and diagrams change the
+    // height after that, so the offset is reapplied until the user (or a
+    // jump) moves the page. Nothing is saved in cleanup: by then the DOM
+    // already holds the next document.
+    const hasContent = html !== null;
+    useLayoutEffect(() => {
+      const container = containerRef.current;
+      const pane = container?.closest<HTMLElement>(".mdr-pane");
+      if (document === null || !hasContent || container === null || !pane) {
+        return;
+      }
+      const position = viewPosition(document);
+      const target = position.readerTop ?? 0;
+      let settling = target > 0;
+      pane.scrollTop = target;
+
+      const observer = new ResizeObserver(() => {
+        pane.scrollTop = target;
+      });
+      const userInput = ["wheel", "pointerdown", "touchstart", "keydown"] as const;
+      const stopSettling = (): void => {
+        settling = false;
+        observer.disconnect();
+        for (const type of userInput) {
+          window.removeEventListener(type, stopSettling, true);
+        }
+      };
+      if (settling) {
+        observer.observe(container);
+        for (const type of userInput) {
+          window.addEventListener(type, stopSettling, { capture: true, passive: true });
+        }
+      }
+      stopSettlingRef.current = stopSettling;
+
+      const record = (): void => {
+        if (!settling) {
+          position.readerTop = pane.scrollTop;
+        }
+      };
+      pane.addEventListener("scroll", record, { passive: true });
+      return () => {
+        stopSettling();
+        pane.removeEventListener("scroll", record);
+      };
+    }, [document, hasContent]);
 
     // Highlighting runs after the plain markup has painted: it costs ~8.5ms
     // per KB of code, which on a code-heavy document is seconds of blocked
@@ -791,6 +842,7 @@ function ReaderPane(api: ExtensionApi) {
           if (target === null) {
             return false;
           }
+          stopSettlingRef.current();
           target.scrollIntoView({ behavior: "smooth", block: "start" });
           return true;
         },
@@ -861,6 +913,10 @@ function ReaderPane(api: ExtensionApi) {
       const container = containerRef.current;
       if (container === null) {
         return;
+      }
+      if (prevFocusModeRef.current !== focusMode) {
+        // Toggling anchors the view to a unit, which moves the page.
+        stopSettlingRef.current();
       }
       if (!focusMode) {
         if (container.getAttribute("data-focus-mode") === "true") {
