@@ -236,6 +236,193 @@ check("jump beats saved offset", async (page) => {
   }, READER_PANE, { timeout: 5000 });
 });
 
+// ---- editor ----
+
+const fileText = (page, name) =>
+  page.evaluate((path) => window.__TAURI_INTERNALS__._files[path], `${DIR}/${name}`);
+
+async function toggleEdit(page) {
+  await page.keyboard.press("Meta+e");
+  await frames(page);
+}
+
+/** First line whose top is inside the editor viewport, with its offset. */
+const topLine = (page) =>
+  page.evaluate(() => {
+    const top = document.querySelector(".cm-scroller").getBoundingClientRect().top;
+    for (const line of document.querySelectorAll(".cm-line")) {
+      const offset = line.getBoundingClientRect().top - top;
+      if (offset >= 0 && line.textContent !== "") return { text: line.textContent, offset };
+    }
+    return null;
+  });
+
+function assertSameLine(got, want, label) {
+  assert(
+    got !== null && got.text === want.text && Math.abs(got.offset - want.offset) <= 1,
+    `${label}: expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`,
+  );
+}
+
+/** Scrolls the virtualized editor until the paragraph exists, then centers it. */
+async function editorScrollTo(page, name, paragraph) {
+  const text = `${name} paragraph ${paragraph} `;
+  for (let i = 0; i < 200; i++) {
+    const found = await page.evaluate((needle) => {
+      const line = [...document.querySelectorAll(".cm-line")].find((l) =>
+        l.textContent.startsWith(needle),
+      );
+      if (line) line.scrollIntoView({ block: "center" });
+      else document.querySelector(".cm-scroller").scrollTop += 500;
+      return line !== undefined;
+    }, text);
+    await frames(page);
+    if (found) return page.locator(".cm-line", { hasText: text });
+  }
+  throw new Error(`never reached ${text}`);
+}
+
+/** Puts the cursor right after "<name> par" in the given paragraph. */
+async function placeCursor(page, name, paragraph) {
+  const line = await editorScrollTo(page, name, paragraph);
+  await line.click({ position: { x: 4, y: 8 } });
+  await page.keyboard.press("Home");
+  for (let i = 0; i < name.length + 4; i++) await page.keyboard.press("ArrowRight");
+  await frames(page);
+}
+
+/** Saves through the app and returns what reached the stubbed disk. */
+async function savedText(page, name, marker) {
+  await page.waitForFunction(
+    ({ path, marker }) => window.__TAURI_INTERNALS__._files[path].includes(marker),
+    { path: `${DIR}/${name}`, marker },
+  );
+  return fileText(page, name);
+}
+
+async function editTabs(page) {
+  await open(page, "a.md");
+  await open(page, "b.md");
+  await open(page, "c.md");
+  await go(page, "a.md");
+  await toggleEdit(page);
+  await page.locator(".cm-content").waitFor();
+}
+
+check("editor keeps scroll and cursor", async (page) => {
+  await editTabs(page);
+  await placeCursor(page, "a", 100);
+  const before = await topLine(page);
+  await go(page, "b.md");
+  await editorScrollTo(page, "b", 40);
+  await go(page, "c.md");
+  await go(page, "a.md");
+  assertSameLine(await topLine(page), before, "after switching");
+  await page.keyboard.type("MARK");
+  await frames(page);
+  assertSameLine(await topLine(page), before, "after typing");
+  const text = await savedText(page, "a.md", "MARK");
+  assert(text.includes("a parMARKagraph 100 "), "typing did not land at the old cursor");
+});
+
+check("undo survives a switch", async (page) => {
+  await editTabs(page);
+  await placeCursor(page, "a", 100);
+  await page.keyboard.type("XYZ");
+  await savedText(page, "a.md", "XYZ");
+  await go(page, "b.md");
+  await go(page, "a.md");
+  await page.keyboard.press("Meta+z");
+  await page.waitForFunction(
+    (path) => !window.__TAURI_INTERNALS__._files[path].includes("XYZ"),
+    `${DIR}/a.md`,
+  );
+  assert((await fileText(page, "a.md")) === FILES["a.md"], "undo did not restore the text");
+});
+
+check("editor position survives reading mode", async (page) => {
+  await editTabs(page);
+  await placeCursor(page, "a", 100);
+  const before = await topLine(page);
+  await toggleEdit(page);
+  await page.locator(".mdr-reader").waitFor();
+  await toggleEdit(page);
+  await page.locator(".cm-content").waitFor();
+  assertSameLine(await topLine(page), before, "after reading mode");
+  await page.keyboard.type("Q");
+  const text = await savedText(page, "a.md", "Q");
+  assert(
+    text === FILES["a.md"].replace("a paragraph 100 ", "a parQagraph 100 "),
+    "typing after reading mode did not insert exactly one character at the cursor",
+  );
+});
+
+check("background change keeps cursor", async (page) => {
+  await editTabs(page);
+  await placeCursor(page, "a", 100);
+  const before = await topLine(page);
+  await go(page, "b.md");
+  await page.evaluate((path) => {
+    const T = window.__TAURI_INTERNALS__;
+    T._files[path] = `prepended line\n${T._files[path]}`;
+    T.emitFsEvent({ changed: [], modified: [path] });
+  }, `${DIR}/a.md`);
+  await page.waitForTimeout(500);
+  await go(page, "a.md");
+  assertSameLine(await topLine(page), before, "after background change");
+  await page.keyboard.type("MARK");
+  const text = await savedText(page, "a.md", "MARK");
+  assert(text.includes("a parMARKagraph 100 "), "cursor lost its text");
+  await page.keyboard.press("Meta+z");
+  await page.keyboard.press("Meta+z");
+  await page.waitForFunction(
+    (path) => !window.__TAURI_INTERNALS__._files[path].includes("MARK"),
+    `${DIR}/a.md`,
+  );
+  assert(
+    (await fileText(page, "a.md")).startsWith("prepended line\n"),
+    "undo reverted the background change",
+  );
+});
+
+check("CRLF file stays clean", async (page) => {
+  await open(page, "crlf.md");
+  await open(page, "b.md");
+  await go(page, "crlf.md");
+  await toggleEdit(page);
+  await editorScrollTo(page, "crlf", 100);
+  const before = await topLine(page);
+  await go(page, "b.md");
+  await go(page, "crlf.md");
+  assertSameLine(await topLine(page), before, "crlf.md");
+  assert((await page.locator(".mdr-tab-dirty").count()) === 0, "switching dirtied the file");
+  assert((await fileText(page, "crlf.md")) === FILES["crlf.md"], "switching rewrote the file");
+});
+
+check("closed tab forgets editor position", async (page) => {
+  await editTabs(page);
+  await placeCursor(page, "a", 100);
+  await close(page, "a.md");
+  await open(page, "a.md");
+  const top = await page.locator(".cm-scroller").evaluate((el) => el.scrollTop);
+  assert(top === 0, `reopened editor scrollTop ${top}`);
+});
+
+check("split view restores both", async (page) => {
+  await open(page, "a.md");
+  await open(page, "b.md");
+  await go(page, "a.md");
+  await page.keyboard.press("Alt+Meta+e");
+  await page.locator(".cm-content").waitFor();
+  await editorScrollTo(page, "a", 60);
+  await setPaneTop(page, 700);
+  const before = await topLine(page);
+  await go(page, "b.md");
+  await go(page, "a.md");
+  assertSameLine(await topLine(page), before, "split editor");
+  await expectTop(page, 700, "split reader");
+});
+
 async function main() {
   const vite = spawn(
     process.execPath,

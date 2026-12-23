@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef } from "react";
 import type { JSX, RefObject } from "react";
 import { EditorState, RangeSetBuilder, StateEffect, StateField, Transaction } from "@codemirror/state";
 import { EditorView, keymap, drawSelection, dropCursor, Decoration, ViewPlugin } from "@codemirror/view";
 import type { DecorationSet, ViewUpdate } from "@codemirror/view";
+import type { Extension } from "@codemirror/state";
 import { SearchQuery } from "@codemirror/search";
 import { defaultKeymap, history, historyKeymap, indentWithTab } from "@codemirror/commands";
 import { syntaxHighlighting, HighlightStyle, indentUnit } from "@codemirror/language";
@@ -14,6 +15,9 @@ import { useService } from "../core/state/storeHooks";
 import { searchTargetRegistryKey } from "../core/search/searchTypes";
 import type { SearchTarget } from "../core/search/searchTypes";
 import type { Document } from "../core/workspace/document";
+import { tabs } from "../core/tabs/tabStore";
+import { viewPosition } from "../core/tabs/viewPositions";
+import type { SavedEditor } from "../core/tabs/viewPositions";
 import { mdOutlineCacheKey, renderMermaidKey } from "./markdownContract";
 import { outlineNavigationKey, usePendingJump } from "./outline";
 import type { OutlineJumpTarget } from "./outline";
@@ -41,7 +45,7 @@ const mdrHighlightStyle = HighlightStyle.define([
 // highlighter decorates all matches of the find bar's query, and navigation
 // moves the selection so CodeMirror's own scroll-into-view machinery applies.
 
-const setFindQuery = StateEffect.define<SearchQuery>();
+const setFindQuery = StateEffect.define<SearchQuery | null>();
 
 const findQueryField = StateField.define<SearchQuery | null>({
   create: () => null,
@@ -218,6 +222,51 @@ class EditorSearchTarget implements SearchTarget {
   }
 }
 
+/** The single replaced region between two texts, so positions outside it hold. */
+function minimalChange(
+  from: string,
+  to: string,
+): { from: number; to: number; insert: string } {
+  const shorter = Math.min(from.length, to.length);
+  let start = 0;
+  while (start < shorter && from[start] === to[start]) {
+    start += 1;
+  }
+  let tail = 0;
+  while (
+    tail < shorter - start &&
+    from[from.length - 1 - tail] === to[to.length - 1 - tail]
+  ) {
+    tail += 1;
+  }
+  return { from: start, to: from.length - tail, insert: to.slice(start, to.length - tail) };
+}
+
+/**
+ * Rebuilds a tab's editor as it was left: scroll, selection and undo history.
+ * Extensions are swapped for fresh ones because the saved ones may close over
+ * a pane that has since unmounted. Text that changed in the background is
+ * applied outside the undo history.
+ */
+function restoreEditor(
+  saved: SavedEditor,
+  text: string,
+  extensions: Extension,
+): { state: EditorState; scrollTo?: StateEffect<unknown> } {
+  const transaction = saved.state.update({
+    ...(saved.text === text
+      ? {}
+      : {
+          // CodeMirror normalizes line breaks, so compare like with like.
+          changes: minimalChange(saved.state.doc.toString(), text.replace(/\r\n?/g, "\n")),
+        }),
+    effects: [StateEffect.reconfigure.of(extensions), setFindQuery.of(null)],
+    annotations: [Transaction.remote.of(true), Transaction.addToHistory.of(false)],
+  });
+  const scrollTo = saved.scroll.map(transaction.changes);
+  return { state: transaction.state, ...(scrollTo === undefined ? {} : { scrollTo }) };
+}
+
 /**
  * Owns the imperative CodeMirror lifecycle for one routed document:
  * creates the view when a document appears, destroys it on change or
@@ -251,7 +300,9 @@ function useCodeMirror(
     mermaidRef.current = getMermaid;
   });
 
-  useEffect(() => {
+  // Layout effect: teardown must read the scroll position while the view is
+  // still attached, and a restored position must land before paint.
+  useLayoutEffect(() => {
     const host = hostRef.current;
     if (document === null || host === null) {
       viewRef.current?.destroy();
@@ -259,34 +310,42 @@ function useCodeMirror(
       return;
     }
     viewRef.current?.destroy();
-    const view = new EditorView({
-      parent: host,
-      state: EditorState.create({
-        doc: document.text,
-        extensions: [
-          drawSelection(),
-          dropCursor(),
-          indentUnit.of("  "),
-          markdown({ codeLanguages: mermaidCodeLanguages }),
-          history(),
-          EditorView.lineWrapping,
-          syntaxHighlighting(mdrHighlightStyle),
-          findQueryField,
-          findHighlighter,
-          createWikilinkCompletion(() => linkIndexRef.current(), [mermaidTemplateCompletion]),
-          mermaidLinter(() => mermaidRef.current()),
-          mermaidPreloadOnEdit(() => mermaidRef.current()),
-          keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
-          EditorView.updateListener.of((update) => {
-            if (update.docChanged) {
-              const next = update.state.doc.toString();
-              syncedTextRef.current = next;
-              document.setText(next);
-              changedHandlerRef.current();
-            }
-          }),
-        ],
+    const extensions: Extension = [
+      drawSelection(),
+      dropCursor(),
+      indentUnit.of("  "),
+      markdown({ codeLanguages: mermaidCodeLanguages }),
+      history(),
+      EditorView.lineWrapping,
+      syntaxHighlighting(mdrHighlightStyle),
+      findQueryField,
+      findHighlighter,
+      createWikilinkCompletion(() => linkIndexRef.current(), [mermaidTemplateCompletion]),
+      mermaidLinter(() => mermaidRef.current()),
+      mermaidPreloadOnEdit(() => mermaidRef.current()),
+      keymap.of([indentWithTab, ...defaultKeymap, ...historyKeymap]),
+      EditorView.updateListener.of((update) => {
+        if (update.docChanged) {
+          const next = update.state.doc.toString();
+          syncedTextRef.current = next;
+          document.setText(next);
+          changedHandlerRef.current();
+        }
       }),
+    ];
+    const saved = viewPosition(document).editor;
+    const initial: { state: EditorState; scrollTo?: StateEffect<unknown> } =
+      saved === undefined
+        ? { state: EditorState.create({ doc: document.text, extensions }) }
+        : restoreEditor(saved, document.text, extensions);
+    const view = new EditorView({ parent: host, ...initial });
+    // A restored scroll lands on the first measure. Torn down before that
+    // (quick switch, StrictMode), the view still reads 0: keep the old one.
+    let measured = false;
+    view.requestMeasure({
+      read: () => {
+        measured = true;
+      },
     });
     viewRef.current = view;
     view.focus();
@@ -308,6 +367,17 @@ function useCodeMirror(
     });
     return () => {
       unsubscribe();
+      // A closed tab has already left the list; reopening it starts fresh.
+      if (tabs.has(document.path)) {
+        viewPosition(document).editor = {
+          state: view.state,
+          scroll:
+            !measured && initial.scrollTo !== undefined && view.state.doc === initial.state.doc
+              ? initial.scrollTo
+              : view.scrollSnapshot(),
+          text: document.text,
+        };
+      }
       view.destroy();
       viewRef.current = null;
     };

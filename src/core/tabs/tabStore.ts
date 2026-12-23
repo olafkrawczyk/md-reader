@@ -68,6 +68,11 @@ class TabStore {
     return this.#pathsSnapshot;
   }
 
+  /** Live membership: unlike `paths`, current even mid-mutation, before notify. */
+  has(path: string): boolean {
+    return this.#paths.includes(path);
+  }
+
   get activePath(): string | null {
     return this.#activePath;
   }
